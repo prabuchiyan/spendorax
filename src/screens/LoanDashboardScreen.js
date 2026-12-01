@@ -1,8 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
-  Modal,
-  Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
@@ -11,23 +9,29 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Snackbar } from "react-native-paper";
 import { getLoans, getLoanPayments } from "../services/loans";
 import events from "../services/events";
 import ContextualFAB from "../components/ContextualFAB";
 import LoanQuickActions from "../components/LoanQuickActions";
+import LoanGuideModal from "../components/LoanGuideModal";
+import ResponsiveBottomSheet from "../components/ResponsiveBottomSheet";
 import { useTheme } from "../context/ThemeContext";
 import { Spacing } from "../components/Theme";
 import { useAppDispatch, useLoans } from "../redux/hooks";
 import { setLoans } from "../redux/slices/loanSlice";
 import CurrencyText from "../components/CurrencyText";
+import { findLoanTypeMeta } from "../utils/loanFormUtils";
+import { getReadableColor, getSoftTint } from "../utils/budgetDashboardUtils";
 import {
   buildLoanActionNavigation,
   computeDirectionSummary,
   computeUpcomingDueInfo,
   getDashboardQuickActions,
   getLoanDirection,
+  getQuickPickerActionMeta,
   getRecentActivityMeta,
   isLoanActive,
   isLoanOverdue,
@@ -885,6 +889,14 @@ function EmptyCard({
    QUICK LOAN PICKER MODAL (FOR MULTI-LOAN SHORTCUTS)
 ========================================================= */
 
+const PICKER_FALLBACK_COLORS = [
+  "#2563EB",
+  "#EA580C",
+  "#059669",
+  "#7C3AED",
+  "#0891B2",
+];
+
 function QuickLoanPickerModal({
   visible,
   actionKey,
@@ -895,96 +907,268 @@ function QuickLoanPickerModal({
   theme,
   isDarkMode,
 }) {
-  if (!visible) return null;
-
-  const titleMap = {
-    pay: "Select Loan to Pay EMI",
-    prepay: "Select Loan to Prepay",
-    receive: "Select Loan to Receive Payment",
-    lendMore: "Select Loan to Lend More",
-  };
-
+  const insets = useSafeAreaInsets();
+  const actionMeta = getQuickPickerActionMeta(actionKey, isDarkMode);
   const isBorrowed = direction === "BORROWED";
+  const safeLoans = Array.isArray(loans) ? loans : [];
+  const actionReadable = getReadableColor(actionMeta.accent, isDarkMode);
+  const bottomSafePad = Math.max(insets.bottom || 0, 14);
 
   return (
-    <Modal
+    <ResponsiveBottomSheet
       visible={visible}
-      transparent
-      animationType="fade"
-      statusBarTranslucent
       onRequestClose={onClose}
+      maxHeightRatio={0.84}
+      sheetStyle={{
+        backgroundColor: theme.modalBg,
+        borderTopLeftRadius: 26,
+        borderTopRightRadius: 26,
+        borderTopWidth: 1,
+        borderColor: theme.border,
+      }}
     >
-      <View style={[styles.modalOverlay, { backgroundColor: theme.modalOverlay }]}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
-        <View
-          style={[
-            styles.modalSheet,
-            {
-              backgroundColor: theme.modalBg,
-              borderColor: theme.border,
-            },
-          ]}
-        >
-          <View style={styles.modalHeader}>
-            <Text style={[styles.modalTitle, { color: theme.textPrimary }]}>
-              {titleMap[actionKey] || "Choose a Loan"}
-            </Text>
-            <TouchableOpacity onPress={onClose} hitSlop={10}>
-              <MaterialCommunityIcons
-                name="close"
-                size={22}
-                color={theme.textSecondary}
-              />
+      {({ maxHeight }) => (
+        <View style={[styles.pickerSheetBody, { maxHeight, paddingBottom: bottomSafePad }]}>
+          <View
+            style={[
+              styles.pickerDragHandle,
+              { backgroundColor: isDarkMode ? "#475569" : "#CBD5E1" },
+            ]}
+          />
+
+          {/* SOFT-TINTED ACTION HEADER */}
+          <View
+            style={[
+              styles.pickerHeroCard,
+              {
+                backgroundColor: getSoftTint(
+                  actionMeta.accent,
+                  isDarkMode,
+                  isDarkMode ? 0.14 : 0.07
+                ),
+                borderWidth: 1,
+                borderColor: getSoftTint(actionMeta.accent, isDarkMode, 0.25),
+              },
+            ]}
+          >
+            <View style={styles.pickerHeroLeft}>
+              <View
+                style={[
+                  styles.pickerHeroIconTile,
+                  { backgroundColor: actionMeta.accent },
+                ]}
+              >
+                <MaterialCommunityIcons
+                  name={actionMeta.icon}
+                  size={20}
+                  color="#FFFFFF"
+                />
+              </View>
+
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <View style={styles.pickerHeroBadgeRow}>
+                  <View
+                    style={[
+                      styles.pickerHeroBadge,
+                      {
+                        backgroundColor: getSoftTint(actionMeta.accent, isDarkMode, 0.16),
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.pickerHeroBadgeText, { color: actionReadable }]}>
+                      {actionMeta.badge} • {safeLoans.length} ACTIVE
+                    </Text>
+                  </View>
+                </View>
+
+                <Text
+                  style={[styles.pickerHeroTitle, { color: theme.textPrimary }]}
+                  numberOfLines={1}
+                >
+                  {actionMeta.title}
+                </Text>
+                <Text
+                  style={[styles.pickerHeroSubtitle, { color: theme.textSecondary }]}
+                  numberOfLines={1}
+                >
+                  {actionMeta.subtitle}
+                </Text>
+              </View>
+            </View>
+
+            <TouchableOpacity
+              onPress={onClose}
+              style={[
+                styles.pickerHeroCloseBtn,
+                { backgroundColor: isDarkMode ? "#334155" : "#E2E8F0" },
+              ]}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            >
+              <MaterialCommunityIcons name="close" size={17} color={theme.textSecondary} />
             </TouchableOpacity>
           </View>
 
           <ScrollView
-            style={{ maxHeight: 340 }}
             showsVerticalScrollIndicator={false}
+            contentContainerStyle={styles.pickerListContent}
           >
-            {loans.map((item) => (
-              <TouchableOpacity
-                key={item.id}
-                activeOpacity={0.8}
-                onPress={() => onSelectLoan(item)}
-                style={[
-                  styles.pickerRow,
-                  {
-                    backgroundColor: theme.cardBgSecondary,
-                    borderColor: theme.border,
-                  },
-                ]}
-              >
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text
-                    style={[styles.pickerLoanName, { color: theme.textPrimary }]}
-                    numberOfLines={1}
-                  >
-                    {item.loan_name}
-                  </Text>
-                  <Text
-                    style={[styles.pickerLoanMeta, { color: theme.textSecondary }]}
-                    numberOfLines={1}
-                  >
-                    {isBorrowed ? "Balance: " : "Pending: "}
-                    {money(item.outstanding_amount)}
-                    {number(item.emi_amount) > 0
-                      ? ` • EMI ${money(item.emi_amount)}`
-                      : ""}
-                  </Text>
-                </View>
+            {safeLoans.map((item, idx) => {
+              const typeMeta = findLoanTypeMeta(item.loan_type);
+              const rawAccent =
+                typeMeta && typeMeta.key !== "Other" && typeMeta.color !== "#94A3B8"
+                  ? typeMeta.color
+                  : PICKER_FALLBACK_COLORS[idx % PICKER_FALLBACK_COLORS.length];
+              const cardReadable = getReadableColor(rawAccent, isDarkMode);
+              const principal = number(item.principal_amount);
+              const outstanding = number(item.outstanding_amount);
+              const paid = Math.max(principal - outstanding, number(item.principal_paid));
+              const total = Math.max(principal, paid + outstanding, 1);
+              const paidPct = Math.min(100, Math.max(0, Math.round((paid / total) * 100)));
 
-                <MaterialCommunityIcons
-                  name="chevron-right"
-                  size={20}
-                  color={theme.textMuted}
-                />
-              </TouchableOpacity>
-            ))}
+              return (
+                <TouchableOpacity
+                  key={item.id}
+                  activeOpacity={0.82}
+                  onPress={() => onSelectLoan(item)}
+                  style={[
+                    styles.pickerRow,
+                    {
+                      backgroundColor: theme.cardBgSecondary,
+                      borderColor: theme.border,
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.pickerIconTile,
+                      {
+                        backgroundColor: getSoftTint(
+                          rawAccent,
+                          isDarkMode,
+                          isDarkMode ? 0.2 : 0.12
+                        ),
+                      },
+                    ]}
+                  >
+                    <MaterialCommunityIcons
+                      name={typeMeta?.icon || "bank-outline"}
+                      size={20}
+                      color={cardReadable}
+                    />
+                  </View>
+
+                  <View style={styles.pickerCardMid}>
+                    <Text
+                      style={[styles.pickerLoanName, { color: theme.textPrimary }]}
+                      numberOfLines={2}
+                    >
+                      {item.loan_name}
+                    </Text>
+
+                    <View style={styles.pickerChipRow}>
+                      <View
+                        style={[
+                          styles.pickerTypeChip,
+                          {
+                            backgroundColor: getSoftTint(
+                              rawAccent,
+                              isDarkMode,
+                              isDarkMode ? 0.18 : 0.1
+                            ),
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[styles.pickerTypeChipText, { color: cardReadable }]}
+                          numberOfLines={1}
+                        >
+                          {typeMeta?.label || (isBorrowed ? "Loan" : "Lent")}
+                        </Text>
+                      </View>
+
+                      {number(item.emi_amount) > 0 ? (
+                        <View
+                          style={[
+                            styles.pickerEmiChip,
+                            {
+                              backgroundColor: getSoftTint(
+                                actionMeta.accent,
+                                isDarkMode,
+                                isDarkMode ? 0.16 : 0.09
+                              ),
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[styles.pickerEmiChipText, { color: actionReadable }]}
+                            numberOfLines={1}
+                          >
+                            EMI {money(item.emi_amount)}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+
+                    <View style={styles.pickerProgressWrap}>
+                      <View
+                        style={[
+                          styles.pickerProgressBar,
+                          {
+                            backgroundColor: isDarkMode
+                              ? "rgba(255,255,255,0.08)"
+                              : "rgba(15,23,42,0.08)",
+                          },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.pickerProgressFill,
+                            {
+                              width: `${paidPct}%`,
+                              backgroundColor: rawAccent,
+                            },
+                          ]}
+                        />
+                      </View>
+                      <Text style={[styles.pickerProgressLabel, { color: theme.textSecondary }]}>
+                        {paidPct}% {isBorrowed ? "paid" : "back"}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.pickerRightCol}>
+                    <Text style={[styles.pickerBalanceLabel, { color: theme.textSecondary }]}>
+                      {isBorrowed ? "Balance" : "Pending"}
+                    </Text>
+                    <Text style={[styles.pickerBalanceAmount, { color: theme.textPrimary }]}>
+                      {money(outstanding)}
+                    </Text>
+                    <View
+                      style={[
+                        styles.pickerArrowPill,
+                        {
+                          backgroundColor: getSoftTint(
+                            actionMeta.accent,
+                            isDarkMode,
+                            isDarkMode ? 0.18 : 0.1
+                          ),
+                        },
+                      ]}
+                    >
+                      <MaterialCommunityIcons
+                        name="chevron-right"
+                        size={16}
+                        color={actionReadable}
+                      />
+                    </View>
+                  </View>
+                </TouchableOpacity>
+              );
+            })}
           </ScrollView>
         </View>
-      </View>
-    </Modal>
+      )}
+    </ResponsiveBottomSheet>
   );
 }
 
@@ -1012,6 +1196,7 @@ function LoanDirectionDashboard({ navigation }) {
   });
   const [snackbarMsg, setSnackbarMsg] = useState("");
   const [snackbarVisible, setSnackbarVisible] = useState(false);
+  const [showGuideModal, setShowGuideModal] = useState(false);
 
   const load = useCallback(
     async ({ silent = false } = {}) => {
@@ -1285,7 +1470,19 @@ function LoanDirectionDashboard({ navigation }) {
             />
 
             <View style={{ flex: 1, minWidth: 0, marginLeft: 10 }}>
-              <Text style={[styles.headerTitle, { color: theme.textPrimary }]}>
+              <Text
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.82}
+                style={[
+                  styles.headerTitle,
+                  {
+                    color: theme.textPrimary,
+                    fontSize: screenWidth < 380 ? 19 : 22,
+                    lineHeight: screenWidth < 380 ? 23 : 26,
+                  },
+                ]}
+              >
                 {title}
               </Text>
 
@@ -1298,26 +1495,54 @@ function LoanDirectionDashboard({ navigation }) {
             </View>
           </View>
 
-          <TouchableOpacity
-            activeOpacity={0.8}
-            onPress={() => navigation.navigate("LoanList", { direction })}
-            style={[
-              styles.headerAllBtn,
-              {
-                backgroundColor: theme.cardBg,
-                borderColor: theme.border,
-              },
-            ]}
-          >
-            <MaterialCommunityIcons
-              name="format-list-bulleted"
-              size={15}
-              color={accent}
-            />
-            <Text style={[styles.headerAllBtnText, { color: theme.textPrimary }]}>
-              All ({allLoans.length})
-            </Text>
-          </TouchableOpacity>
+          <View style={styles.headerActionsRow}>
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={() => setShowGuideModal(true)}
+              style={[
+                styles.headerGuidePill,
+                {
+                  backgroundColor: isDarkMode ? "#2D2006" : "#FEF3C7",
+                  borderColor: isDarkMode ? "#78350F" : "#FDE68A",
+                },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name="lightbulb-on-outline"
+                size={15}
+                color={isDarkMode ? "#FBBF24" : "#D97706"}
+              />
+              <Text
+                style={[
+                  styles.headerGuidePillText,
+                  { color: isDarkMode ? "#FDE68A" : "#92400E" },
+                ]}
+              >
+                Guide
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={() => navigation.navigate("LoanList", { direction })}
+              style={[
+                styles.headerAllBtn,
+                {
+                  backgroundColor: theme.cardBg,
+                  borderColor: theme.border,
+                },
+              ]}
+            >
+              <MaterialCommunityIcons
+                name="format-list-bulleted"
+                size={15}
+                color={accent}
+              />
+              <Text style={[styles.headerAllBtnText, { color: theme.textPrimary }]}>
+                All ({allLoans.length})
+              </Text>
+            </TouchableOpacity>
+          </View>
         </View>
 
         {/* TABS */}
@@ -1582,6 +1807,16 @@ function LoanDirectionDashboard({ navigation }) {
         ]}
       />
 
+      {/* GUIDE MODAL */}
+      <LoanGuideModal
+        visible={showGuideModal}
+        onClose={() => setShowGuideModal(false)}
+        direction={direction}
+        onQuickAdd={(targetDir) =>
+          navigation.navigate("LoanForm", { initialDirection: targetDir })
+        }
+      />
+
       {/* SNACKBAR */}
       <Snackbar
         visible={snackbarVisible}
@@ -1604,13 +1839,32 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     marginBottom: 12,
-    gap: 10,
+    gap: 8,
   },
   headerLeft: {
     flexDirection: "row",
     alignItems: "center",
     flex: 1,
     minWidth: 0,
+  },
+  headerActionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
+  headerGuidePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  headerGuidePillText: {
+    fontSize: 11,
+    fontWeight: "800",
   },
   headerTitle: {
     fontSize: 22,
@@ -1625,7 +1879,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
-    paddingHorizontal: 11,
+    paddingHorizontal: 10,
     paddingVertical: 7,
     borderRadius: 14,
     borderWidth: 1,
@@ -2049,44 +2303,170 @@ const styles = StyleSheet.create({
   },
 
   /* Modal Picker */
-  modalOverlay: {
-    flex: 1,
-    justifyContent: "flex-end",
+  pickerSheetBody: {
+    width: "100%",
+    flexShrink: 1,
+    paddingHorizontal: 16,
   },
-  modalSheet: {
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    borderWidth: 1,
-    padding: 18,
-    paddingBottom: 28,
+  pickerDragHandle: {
+    width: 42,
+    height: 4,
+    borderRadius: 2,
+    alignSelf: "center",
+    marginTop: 10,
+    marginBottom: 10,
   },
-  modalHeader: {
+  pickerHeroCard: {
+    borderRadius: 16,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    marginBottom: 14,
+    gap: 10,
+    marginBottom: 12,
   },
-  modalTitle: {
-    fontSize: 16,
+  pickerHeroLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    flex: 1,
+    minWidth: 0,
+    gap: 11,
+  },
+  pickerHeroIconTile: {
+    width: 38,
+    height: 38,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  pickerHeroBadgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginBottom: 3,
+  },
+  pickerHeroBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  pickerHeroBadgeText: {
+    fontSize: 9.5,
     fontWeight: "900",
+    letterSpacing: 0.4,
+  },
+  pickerHeroTitle: {
+    fontSize: 15.5,
+    fontWeight: "900",
+  },
+  pickerHeroSubtitle: {
+    fontSize: 11.5,
+    fontWeight: "500",
+    marginTop: 1,
+  },
+  pickerHeroCloseBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  pickerListContent: {
+    paddingBottom: 6,
+    gap: 9,
   },
   pickerRow: {
     flexDirection: "row",
     alignItems: "center",
-    padding: 13,
-    borderRadius: 15,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    borderRadius: 16,
     borderWidth: 1,
-    marginBottom: 8,
-    gap: 10,
+    gap: 11,
+  },
+  pickerIconTile: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
+    flexShrink: 0,
+  },
+  pickerCardMid: {
+    flex: 1,
+    minWidth: 0,
+    gap: 5,
   },
   pickerLoanName: {
     fontSize: 14,
     fontWeight: "800",
   },
-  pickerLoanMeta: {
-    fontSize: 11,
-    fontWeight: "600",
+  pickerChipRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 5,
+  },
+  pickerTypeChip: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  pickerTypeChipText: {
+    fontSize: 10,
+    fontWeight: "800",
+  },
+  pickerEmiChip: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  pickerEmiChipText: {
+    fontSize: 10,
+    fontWeight: "800",
+  },
+  pickerProgressWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  pickerProgressBar: {
+    flex: 1,
+    height: 5,
+    borderRadius: 999,
+    overflow: "hidden",
+  },
+  pickerProgressFill: {
+    height: "100%",
+    borderRadius: 999,
+  },
+  pickerProgressLabel: {
+    fontSize: 10,
+    fontWeight: "700",
+  },
+  pickerRightCol: {
+    alignItems: "flex-end",
+    justifyContent: "center",
+    flexShrink: 0,
+    gap: 2,
+  },
+  pickerBalanceLabel: {
+    fontSize: 9.5,
+    fontWeight: "700",
+  },
+  pickerBalanceAmount: {
+    fontSize: 13.5,
+    fontWeight: "900",
+  },
+  pickerArrowPill: {
     marginTop: 2,
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });
 

@@ -60,7 +60,10 @@ const periodKeys = [...periodBlockMatch[1].matchAll(/key:\s*'([^']+)'/g)].map((m
 assert.deepStrictEqual(periodKeys, ['all', 'month', 'week', 'today'], 'PERIOD_OPTIONS order must be All Time, This Month, 7 Days, Today');
 assert(screenContent.includes('FILTER_OPTIONS') && screenContent.includes('activeFilter'), 'TransactionsScreen must expose All/Expense/Income/Transfer filters');
 assert(screenContent.includes('SORT_MODES') && screenContent.includes('cycleSortMode'), 'TransactionsScreen must expose sort cycling');
-assert(screenContent.includes("navigation.navigate('Search')"), 'Search bar must include direct shortcut to Advanced Search');
+assert(
+  screenContent.includes("navigation.navigate('Search'") && screenContent.includes('openAdvanced: true'),
+  'Search bar must include direct shortcut to Advanced Search with openAdvanced param'
+);
 assert(screenContent.includes('keyboardShouldPersistTaps="handled"'), 'SectionList must keep taps responsive while search keyboard is open');
 assert(screenContent.includes('RefreshControl'), 'SectionList must support pull-to-refresh');
 assert(screenContent.includes('<ResponsiveBottomSheet') && screenContent.includes('<CommonBottomSheetModal'), 'Long-press action sheet and delete confirmation must use unified sheet modals');

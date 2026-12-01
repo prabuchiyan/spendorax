@@ -943,7 +943,12 @@ export default function TransactionsScreen({ navigation }) {
 
         <TouchableOpacity
           activeOpacity={0.8}
-          onPress={() => navigation.navigate('Search')}
+          onPress={() =>
+            navigation.navigate('Search', {
+              openAdvanced: true,
+              openAdvancedRequestId: Date.now(),
+            })
+          }
           accessibilityLabel="Open advanced search"
           style={[
             styles.advancedBtn,

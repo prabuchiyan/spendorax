@@ -34,7 +34,7 @@ import ContextualFAB from '../components/ContextualFAB';
 import SearchableItemPickerModal from '../components/SearchableItemPickerModal';
 import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 
-export default function SearchScreen({ navigation }) {
+export default function SearchScreen({ navigation, route }) {
   const { isDarkMode, theme } = useTheme();
   const dispatch = useAppDispatch();
   const reduxCategories = useCategories();
@@ -52,6 +52,7 @@ export default function SearchScreen({ navigation }) {
   const [isSearching, setIsSearching] = useState(false);
   const sectionListRef = useRef(null);
   const shouldScrollToTopRef = useRef(false);
+  const handledOpenAdvancedRef = useRef(null);
   const hasItemsRef = useRef(items.length > 0);
   hasItemsRef.current = items.length > 0;
 
@@ -94,7 +95,7 @@ export default function SearchScreen({ navigation }) {
     return map;
   }, [sources]);
 
-  const openAdvancedModal = () => {
+  const openAdvancedModal = useCallback(() => {
     if (reduxFilter) {
       setAdvAmount(reduxFilter.advAmount || '');
       setAdvNote(reduxFilter.advNote || '');
@@ -110,7 +111,33 @@ export default function SearchScreen({ navigation }) {
       setGroupByOption(reduxFilter.groupByOption || 'day');
     }
     setAdvancedModalVisible(true);
-  };
+  }, [reduxFilter]);
+
+  useEffect(() => {
+    const shouldOpen = Boolean(route?.params?.openAdvanced);
+    if (!shouldOpen) {
+      handledOpenAdvancedRef.current = null;
+      return;
+    }
+
+    const requestKey = route?.params?.openAdvancedRequestId ?? 'open';
+    if (handledOpenAdvancedRef.current === requestKey) return;
+    handledOpenAdvancedRef.current = requestKey;
+
+    openAdvancedModal();
+
+    if (typeof navigation?.setParams === 'function') {
+      navigation.setParams({
+        openAdvanced: undefined,
+        openAdvancedRequestId: undefined,
+      });
+    }
+  }, [
+    route?.params?.openAdvanced,
+    route?.params?.openAdvancedRequestId,
+    openAdvancedModal,
+    navigation,
+  ]);
   const formatMonth = (yyyyMm) => {
     if (!yyyyMm) return '';
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

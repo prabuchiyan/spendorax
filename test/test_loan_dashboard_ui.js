@@ -191,4 +191,39 @@ const multiPay = resolveQuickActionTarget({
 assert.strictEqual(multiPay.type, 'pickLoan');
 assert.strictEqual(multiPay.loans.length, 2);
 
+// Colorful QuickLoanPickerModal metadata & contract checks
+const { getQuickPickerActionMeta } = require('../src/utils/loanDashboardUtils');
+assert.strictEqual(typeof getQuickPickerActionMeta, 'function', 'getQuickPickerActionMeta must be exported');
+
+for (const key of ['pay', 'prepay', 'receive', 'lendMore']) {
+  const meta = getQuickPickerActionMeta(key);
+  assert.ok(meta.title && meta.subtitle, `Action meta for ${key} needs title & subtitle`);
+  assert.ok(
+    meta.subtitle.length <= 40,
+    `Picker subtitle for ${key} should fit cleanly on mobile (<= 40 chars, got ${meta.subtitle.length})`
+  );
+  assert.ok(meta.accent && meta.heroBg && meta.icon, `Action meta for ${key} needs accent, heroBg, and icon`);
+}
+assert.notStrictEqual(
+  getQuickPickerActionMeta('prepay').accent,
+  getQuickPickerActionMeta('pay').accent,
+  'Pay EMI and Prepay picker modals should have distinct accents'
+);
+assert.ok(
+  dashboardContent.includes('ResponsiveBottomSheet') &&
+    dashboardContent.includes('pickerHeroCard') &&
+    dashboardContent.includes('pickerProgressBar'),
+  'QuickLoanPickerModal should use ResponsiveBottomSheet with colorful pickerHeroCard and progress bar'
+);
+const pickerFnSrc = dashboardContent.slice(
+  dashboardContent.indexOf('function QuickLoanPickerModal'),
+  dashboardContent.indexOf('/* =========================================================\n   MAIN DASHBOARD')
+);
+assert.ok(
+  pickerFnSrc.includes('theme.cardBgSecondary') &&
+    pickerFnSrc.includes('pickerBalanceAmount, { color: theme.textPrimary }') &&
+    !pickerFnSrc.includes('borderLeftWidth: 4'),
+  'QuickLoanPickerModal cards should use neutral surfaces, crisp primary balance text, and avoid loud card washes'
+);
+
 console.log('✓ All LoanDashboard Interactive UI & Utils Tests Passed Successfully!');

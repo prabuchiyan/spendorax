@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useMemo } from "react";
+import React, { useEffect, useLayoutEffect, useState, useMemo } from "react";
 import {
   View,
   Text,
@@ -30,6 +30,7 @@ import {
 } from "../utils/dateUtils";
 import ContextualFAB from "../components/ContextualFAB";
 import BottomStatsBar from "../components/BottomStatsBar";
+import HomeGuideModal from "../components/HomeGuideModal";
 import CurrencyText from "../components/CurrencyText";
 import { useBalanceVisibility } from "../context/BalanceVisibilityContext";
 import { usePageLoader } from "../context/PageLoaderContext";
@@ -601,8 +602,57 @@ export default function HomeScreen({ navigation }) {
     };
   }, [isDarkMode, theme]);
 
+  const [showGuideModal, setShowGuideModal] = useState(false);
   const [activeDateKey, setActiveDateKey] = useState(() => getDateKey(new Date()));
   const currentMonthPeriodLabel = activeDateKey.slice(0, 7) || getLocalMonthKey();
+
+  useLayoutEffect(() => {
+    if (typeof navigation?.setOptions !== "function") return;
+    navigation.setOptions({
+      headerRight: () => (
+        <View style={styles.headerRightActions}>
+          <TouchableOpacity
+            activeOpacity={0.8}
+            onPress={() => setShowGuideModal(true)}
+            style={[
+              styles.headerGuidePill,
+              {
+                backgroundColor: isDarkMode ? "#2D2006" : "#FEF3C7",
+                borderColor: isDarkMode ? "#78350F" : "#FDE68A",
+              },
+            ]}
+          >
+            <MaterialCommunityIcons
+              name="lightbulb-on-outline"
+              size={15}
+              color={isDarkMode ? "#FBBF24" : "#D97706"}
+            />
+            <Text
+              style={[
+                styles.headerGuidePillText,
+                { color: isDarkMode ? "#FDE68A" : "#92400E" },
+              ]}
+            >
+              Guide
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => navigation.navigate("Search")}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            style={styles.headerSearchBtn}
+          >
+            <MaterialCommunityIcons
+              name="magnify"
+              size={23}
+              color={palette.primary}
+            />
+          </TouchableOpacity>
+        </View>
+      ),
+    });
+  }, [navigation, isDarkMode, palette.primary]);
 
   const { visible: pageLoaderVisible, show: showPageLoader, hide: hidePageLoader } = usePageLoader();
 
@@ -2671,6 +2721,14 @@ export default function HomeScreen({ navigation }) {
         }}
       />
 
+      <HomeGuideModal
+        visible={showGuideModal}
+        onClose={() => setShowGuideModal(false)}
+        onQuickAdd={() =>
+          navigation.navigate("TransactionAdd", { initialType: "expense" })
+        }
+      />
+
       <PageLoader visible={pageLoaderVisible} />
     </View>
   );
@@ -3197,5 +3255,29 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     textAlign: "center",
     marginTop: 3,
+  },
+  headerRightActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginRight: 12,
+  },
+  headerGuidePill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  headerGuidePillText: {
+    fontSize: 11.5,
+    fontWeight: "800",
+  },
+  headerSearchBtn: {
+    padding: 4,
+    alignItems: "center",
+    justifyContent: "center",
   },
 });

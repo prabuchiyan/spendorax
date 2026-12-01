@@ -275,6 +275,61 @@ function resolveQuickActionTarget({
   };
 }
 
+function getQuickPickerActionMeta(actionKey, isDarkMode = false) {
+  switch (actionKey) {
+    case 'pay':
+      return {
+        key: 'pay',
+        title: 'Select Loan to Pay EMI',
+        subtitle: 'Pick a loan for monthly EMI payment',
+        badge: 'PAY EMI',
+        icon: 'calendar-check-outline',
+        accent: '#2563EB',
+        heroBg: isDarkMode ? '#1E3A8A' : '#1D4ED8',
+      };
+    case 'prepay':
+      return {
+        key: 'prepay',
+        title: 'Select Loan to Prepay',
+        subtitle: 'Pay extra now to save interest',
+        badge: 'PREPAY',
+        icon: 'lightning-bolt',
+        accent: '#EA580C',
+        heroBg: isDarkMode ? '#7C2D12' : '#EA580C',
+      };
+    case 'receive':
+      return {
+        key: 'receive',
+        title: 'Select Loan to Receive Payment',
+        subtitle: 'Pick who paid you back today',
+        badge: 'RECEIVE',
+        icon: 'cash-plus',
+        accent: '#059669',
+        heroBg: isDarkMode ? '#064E3B' : '#059669',
+      };
+    case 'lendMore':
+      return {
+        key: 'lendMore',
+        title: 'Select Loan to Lend More',
+        subtitle: 'Add extra money to this record',
+        badge: 'LEND MORE',
+        icon: 'hand-coin-outline',
+        accent: '#7C3AED',
+        heroBg: isDarkMode ? '#4C1D95' : '#6D28D9',
+      };
+    default:
+      return {
+        key: 'default',
+        title: 'Choose a Loan',
+        subtitle: 'Tap a loan below to continue',
+        badge: 'LOAN',
+        icon: 'bank-outline',
+        accent: '#2563EB',
+        heroBg: isDarkMode ? '#1E3A8A' : '#1D4ED8',
+      };
+  }
+}
+
 module.exports = {
   getLoanDirection,
   isLoanActive,
@@ -285,4 +340,5 @@ module.exports = {
   getDashboardQuickActions,
   buildLoanActionNavigation,
   resolveQuickActionTarget,
+  getQuickPickerActionMeta,
 };
