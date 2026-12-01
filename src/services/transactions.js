@@ -1453,6 +1453,51 @@ function getQuickPeriodRange(period, referenceDate = new Date()) {
   return null;
 }
 
+let queryDataRevision = 0;
+let lastQueryCache = null;
+
+export function invalidateTransactionsQueryCache() {
+  queryDataRevision += 1;
+  lastQueryCache = null;
+}
+
+if (events && typeof events.on === "function") {
+  events.on("transactionsChanged", invalidateTransactionsQueryCache);
+  events.on("categoriesChanged", invalidateTransactionsQueryCache);
+  events.on("sourcesChanged", invalidateTransactionsQueryCache);
+}
+
+const EN_IN_SEARCH_DATE_FORMATTER =
+  typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function"
+    ? new Intl.DateTimeFormat("en-IN", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+      })
+    : null;
+
+function formatSearchDateEnIn(dateObj) {
+  if (!dateObj) return "";
+  try {
+    if (EN_IN_SEARCH_DATE_FORMATTER) {
+      return EN_IN_SEARCH_DATE_FORMATTER.format(dateObj).toLowerCase();
+    }
+  } catch (_) {
+    // Fallback below if Intl formatter throws in constrained runtimes
+  }
+  return dateObj
+    .toLocaleDateString("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    })
+    .toLowerCase();
+}
+
+function yieldToEventLoop() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export async function queryTransactionsWithSummary({
   limit = 30,
   offset = 0,
@@ -1462,8 +1507,56 @@ export async function queryTransactionsWithSummary({
   sortMode = "newest",
 } = {}) {
   try {
+    const safeOffset = Math.max(0, Number(offset || 0));
+    const safeLimit = Math.max(1, Number(limit || 30));
+    const normalizedPeriod = String(period || "all");
+    const normalizedFilter = String(filterType || "all");
+    const normalizedSort = String(sortMode || "newest");
+    const trimmedQuery = String(searchQuery || "").trim().toLowerCase();
+    const cacheKey = `${normalizedPeriod}|${normalizedFilter}|${normalizedSort}|${trimmedQuery}`;
+
+    if (
+      safeOffset > 0 &&
+      lastQueryCache &&
+      lastQueryCache.revision === queryDataRevision &&
+      lastQueryCache.key === cacheKey
+    ) {
+      const cachedItems = lastQueryCache.sorted.slice(safeOffset, safeOffset + safeLimit);
+      return {
+        items: cachedItems,
+        totalCount: lastQueryCache.totalCount,
+        hasMore: safeOffset + cachedItems.length < lastQueryCache.totalCount,
+        summary: lastQueryCache.summary,
+      };
+    }
+
+    const periodRange = getQuickPeriodRange(normalizedPeriod);
+    let txQueryPromise;
+
+    if (Platform.OS !== "web" && periodRange) {
+      // Pad UTC date bounds by +/- 48 hours so timezone offsets around midnight never miss records
+      const startBound = new Date(periodRange.startMs - 48 * 3600 * 1000).toISOString().slice(0, 10);
+      const endBound = new Date(periodRange.endMs + 48 * 3600 * 1000).toISOString().slice(0, 10);
+      txQueryPromise = executeSql(
+        `SELECT * FROM transactions
+         WHERE (date >= ? AND date < ?)
+            OR date IS NULL
+            OR date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+            OR (
+              transfer_group_id IS NOT NULL
+              AND transfer_group_id != ''
+              AND transfer_group_id IN (
+                SELECT transfer_group_id FROM transactions WHERE date >= ? AND date < ?
+              )
+            )`,
+        [startBound, endBound, startBound, endBound]
+      );
+    } else {
+      txQueryPromise = executeSql("SELECT * FROM transactions");
+    }
+
     const [txRes, catRes, srcRes] = await Promise.all([
-      executeSql("SELECT * FROM transactions"),
+      txQueryPromise,
       executeSql("SELECT * FROM categories"),
       executeSql("SELECT * FROM sources"),
     ]);
@@ -1471,6 +1564,10 @@ export async function queryTransactionsWithSummary({
     const rawTransactions = sqlRowsToArray(txRes);
     const categories = sqlRowsToArray(catRes);
     const sources = sqlRowsToArray(srcRes);
+
+    if (rawTransactions.length > 500) {
+      await yieldToEventLoop();
+    }
 
     const categoryNameById = new Map();
     categories.forEach((c) => categoryNameById.set(String(c.id), c.name || ""));
@@ -1524,8 +1621,7 @@ export async function queryTransactionsWithSummary({
       });
     }
 
-    const periodRange = getQuickPeriodRange(period);
-    const trimmedQuery = String(searchQuery || "").trim().toLowerCase();
+    const dateMsMap = new WeakMap();
 
     const scopedTransactions = canonicalTransactions.filter((item) => {
       const parsedDate = parseTransactionDate(item.date);
@@ -1538,17 +1634,15 @@ export async function queryTransactionsWithSummary({
         }
       }
 
+      dateMsMap.set(item, dateMs);
+
       if (trimmedQuery.length > 0) {
         const notes = String(item.notes || "").toLowerCase();
         const catName = String(item.category_name || "").toLowerCase();
         const srcName = String(item.source_name || "").toLowerCase();
         const toSrcName = String(item.to_source_name || "").toLowerCase();
         const amtText = String(item.amount ?? "").toLowerCase();
-        const dateText = parsedDate
-          ? parsedDate
-            .toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
-            .toLowerCase()
-          : "";
+        const dateText = parsedDate ? formatSearchDateEnIn(parsedDate) : "";
 
         if (
           !notes.includes(trimmedQuery) &&
@@ -1603,9 +1697,13 @@ export async function queryTransactionsWithSummary({
         ? scopedTransactions.filter((item) => item.type === filterType)
         : scopedTransactions;
 
+    if (typeFiltered.length > 500) {
+      await yieldToEventLoop();
+    }
+
     const sorted = [...typeFiltered].sort((a, b) => {
-      const da = parseTransactionDate(a.date)?.getTime() || 0;
-      const db = parseTransactionDate(b.date)?.getTime() || 0;
+      const da = dateMsMap.get(a) ?? (parseTransactionDate(a.date)?.getTime() || 0);
+      const db = dateMsMap.get(b) ?? (parseTransactionDate(b.date)?.getTime() || 0);
 
       if (sortMode === "oldest") {
         if (da !== db) return da - db;
@@ -1624,8 +1722,14 @@ export async function queryTransactionsWithSummary({
       return Number(b.id || 0) - Number(a.id || 0);
     });
 
-    const safeOffset = Math.max(0, Number(offset || 0));
-    const safeLimit = Math.max(1, Number(limit || 30));
+    lastQueryCache = {
+      revision: queryDataRevision,
+      key: cacheKey,
+      sorted,
+      totalCount: sorted.length,
+      summary,
+    };
+
     const items = sorted.slice(safeOffset, safeOffset + safeLimit);
 
     return {

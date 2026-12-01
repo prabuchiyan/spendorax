@@ -156,6 +156,21 @@ const CustomDrawerContent = memo(function CustomDrawerContent(props) {
   const { balanceVisible, toggleBalance } = useBalanceVisibility();
   const { isDarkMode, toggleDarkMode, theme } = useTheme();
   const navigatingRef = useRef(false);
+  const navTimerRef = useRef(null);
+
+  useEffect(() => {
+    navigatingRef.current = false;
+  }, [activeRouteName]);
+
+  useEffect(() => {
+    return () => {
+      if (navTimerRef.current) {
+        clearTimeout(navTimerRef.current);
+        navTimerRef.current = null;
+      }
+      navigatingRef.current = false;
+    };
+  }, []);
 
   // Accordion state: strictly only ONE section open at a time ("No multiple open")
   const [openSection, setOpenSection] = useState(() => getCategoryForRoute(activeRouteName));
@@ -180,13 +195,22 @@ const CustomDrawerContent = memo(function CustomDrawerContent(props) {
       return;
     }
 
+    if (navTimerRef.current) {
+      clearTimeout(navTimerRef.current);
+      navTimerRef.current = null;
+    }
+
     navigatingRef.current = true;
     navigation.closeDrawer();
 
     // Give drawer animation (180ms) time to fully close before mounting new screen
-    setTimeout(() => {
-      navigation.navigate(targetRoute);
-      navigatingRef.current = false;
+    navTimerRef.current = setTimeout(() => {
+      navTimerRef.current = null;
+      try {
+        navigation.navigate(targetRoute);
+      } finally {
+        navigatingRef.current = false;
+      }
     }, 220);
   }, [activeRouteName, navigation]);
 
@@ -429,6 +453,7 @@ export default function DrawerNavigator() {
     <Drawer.Navigator
       drawerContent={(props) => <CustomDrawerContent {...props} />}
       screenOptions={({ navigation }) => ({
+        freezeOnBlur: true,
         drawerStyle: {
           width: 280,
           borderTopRightRadius: 20,

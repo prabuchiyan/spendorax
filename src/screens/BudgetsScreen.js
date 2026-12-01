@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useRef } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import {
   View,
@@ -22,6 +22,7 @@ import {
 } from '../services/categoryBudgets';
 import { getCategories } from '../services/categories';
 import events from '../services/events';
+import { getLocalMonthKey } from '../utils/dateUtils';
 import CommonBottomSheetModal from '../components/CommonBottomSheetModal';
 import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 import ContextualFAB from '../components/ContextualFAB';
@@ -83,6 +84,7 @@ export default function BudgetsScreen({ navigation }) {
   const [currentBudgetId, setCurrentBudgetId] = useState(null);
   const [selectedMonthDate, setSelectedMonthDate] = useState(new Date());
   const [availableMonths, setAvailableMonths] = useState([]);
+  const lastCurrentMonthKeyRef = useRef(getLocalMonthKey());
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'over' | 'near' | 'track'
@@ -217,8 +219,9 @@ export default function BudgetsScreen({ navigation }) {
 
   const load = useCallback(async () => {
     try {
+      const liveMonthKey = getLocalMonthKey();
       const [rows, cats, budgets, availMonths] = await Promise.all([
-        getBudgetsForMonth(),
+        getBudgetsForMonth(liveMonthKey),
         getCategories(true),
         getCategoryBudgetSummary(selectedMonth, selectedYear),
         getAvailableBudgetMonths(),
@@ -261,6 +264,12 @@ export default function BudgetsScreen({ navigation }) {
   useFocusEffect(
     useCallback(() => {
       let active = true;
+      const liveNow = new Date();
+      const liveMonthKey = getLocalMonthKey(liveNow);
+      if (lastCurrentMonthKeyRef.current !== liveMonthKey) {
+        lastCurrentMonthKeyRef.current = liveMonthKey;
+        setSelectedMonthDate(new Date(liveNow.getFullYear(), liveNow.getMonth(), 1));
+      }
       InteractionManager.runAfterInteractions(() => {
         if (active) {
           load();
@@ -285,45 +294,61 @@ export default function BudgetsScreen({ navigation }) {
   );
 
   async function syncOverallBudget() {
-    const budgets = await getCategoryBudgetSummary(currentMonth, currentYear);
+    const liveNow = new Date();
+    const liveMonth = liveNow.getMonth() + 1;
+    const liveYear = liveNow.getFullYear();
+    const liveMonthKey = getLocalMonthKey(liveNow);
+
+    const budgets = await getCategoryBudgetSummary(liveMonth, liveYear);
     const totalCategoryBudgets = (budgets || []).reduce(
       (sum, item) => sum + (Number(item.budget) || 0),
       0
     );
 
-    const rows = await getBudgetsForMonth();
+    const rows = await getBudgetsForMonth(liveMonthKey);
     const general = (rows || []).find((r) => r.category_id == null);
 
     if (general) {
       await updateBudget(general.id, {
         category_id: null,
         monthly_limit: totalCategoryBudgets,
-        month: null,
+        month: liveMonthKey,
       });
     } else if (totalCategoryBudgets > 0) {
       const id = await createBudget({
         monthly_limit: totalCategoryBudgets,
         category_id: null,
-        month: null,
+        month: liveMonthKey,
       });
       setCurrentBudgetId(id);
     }
   }
 
   async function setNow() {
+    const liveNow = new Date();
+    const liveMonthKey = getLocalMonthKey(liveNow);
     const value = parseFloat(limit) || 0;
-    if (currentBudgetId) {
-      await updateBudget(currentBudgetId, {
+    let targetBudgetId = currentBudgetId;
+
+    if (lastCurrentMonthKeyRef.current !== liveMonthKey) {
+      lastCurrentMonthKeyRef.current = liveMonthKey;
+      const rows = await getBudgetsForMonth(liveMonthKey);
+      const general = (rows || []).find((r) => r.category_id == null) || rows?.[0];
+      targetBudgetId = general ? general.id : null;
+    }
+
+    if (targetBudgetId) {
+      await updateBudget(targetBudgetId, {
         category_id: null,
         monthly_limit: value,
-        month: null,
+        month: liveMonthKey,
       });
-      events.emit('budgetsChanged', currentBudgetId);
+      events.emit('budgetsChanged', targetBudgetId);
     } else {
       const id = await createBudget({
         monthly_limit: value,
         category_id: null,
-        month: null,
+        month: liveMonthKey,
       });
       events.emit('budgetsChanged', id);
     }

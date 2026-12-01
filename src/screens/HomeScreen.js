@@ -7,6 +7,7 @@ import {
   Animated,
   Easing,
   Platform,
+  AppState,
   StyleSheet,
   useWindowDimensions,
 } from "react-native";
@@ -22,6 +23,11 @@ import { getBillDisplayStatus, getPreferredBillOccurrence } from "../services/bi
 import { getSources } from "../services/sources";
 import { getCategories } from "../services/categories";
 import events from "../services/events";
+import {
+  getDateKey,
+  getLocalMonthKey,
+  getMsUntilNextLocalMidnight,
+} from "../utils/dateUtils";
 import ContextualFAB from "../components/ContextualFAB";
 import BottomStatsBar from "../components/BottomStatsBar";
 import CurrencyText from "../components/CurrencyText";
@@ -206,7 +212,8 @@ async function getHomeCategorySpending(categoriesMap) {
 
 async function getHomeBudgets() {
   try {
-    return await getHomeBudgetsService();
+    const monthKey = getLocalMonthKey();
+    return await getHomeBudgetsService(monthKey);
   } catch (error) {
     console.error("getHomeBudgets error:", error);
 
@@ -594,8 +601,8 @@ export default function HomeScreen({ navigation }) {
     };
   }, [isDarkMode, theme]);
 
-  const { year: currentYear, monthNumber: currentMonthNumber } = getCurrentMonthBounds();
-  const currentMonthPeriodLabel = `${currentYear}-${String(currentMonthNumber).padStart(2, "0")}`;
+  const [activeDateKey, setActiveDateKey] = useState(() => getDateKey(new Date()));
+  const currentMonthPeriodLabel = activeDateKey.slice(0, 7) || getLocalMonthKey();
 
   const { visible: pageLoaderVisible, show: showPageLoader, hide: hidePageLoader } = usePageLoader();
 
@@ -630,6 +637,15 @@ export default function HomeScreen({ navigation }) {
   const hasLoadedRef = React.useRef(false);
 
   const refreshPendingRef = React.useRef(false);
+
+  const lastLoadedDateKeyRef = React.useRef("");
+
+  const mountedRef = React.useRef(true);
+
+  const loadRef = React.useRef(null);
+
+  const selectedBudgetIdRef = React.useRef(selectedBudgetId);
+  selectedBudgetIdRef.current = selectedBudgetId;
 
   const categoriesLoadedRef = React.useRef(
     Object.keys(categoriesMap || {}).length > 0,
@@ -937,7 +953,9 @@ export default function HomeScreen({ navigation }) {
     }
 
     loadingRef.current = true;
+    refreshPendingRef.current = false;
 
+    const loadDateKey = getDateKey(new Date());
     const startTime = Date.now();
     const minimumLoaderDelay = 700;
 
@@ -1019,14 +1037,28 @@ export default function HomeScreen({ navigation }) {
       dispatch(setOtherCategorySpending(others));
 
       /*
-       * Preserve existing selected budget behavior.
+       * Keep selected budget aligned with the active month's budgets.
        */
-      if (loadedBudgets?.length && !selectedBudgetId) {
-        const firstId = String(loadedBudgets[0]?.budget?.id);
-
-        if (firstId) {
-          dispatch(setSelectedBudgetId(firstId));
+      const currentSelectedId = selectedBudgetIdRef.current;
+      if (loadedBudgets?.length) {
+        const hasMatchingBudget =
+          currentSelectedId &&
+          loadedBudgets.some(
+            (item) => String(item?.budget?.id) === String(currentSelectedId),
+          );
+        if (!hasMatchingBudget) {
+          const firstId = String(loadedBudgets[0]?.budget?.id || "");
+          if (firstId) {
+            dispatch(setSelectedBudgetId(firstId));
+          }
         }
+      } else if (currentSelectedId) {
+        dispatch(setSelectedBudgetId(""));
+      }
+
+      lastLoadedDateKeyRef.current = loadDateKey;
+      if (mountedRef.current) {
+        setActiveDateKey(loadDateKey);
       }
 
       return loadedBudgets;
@@ -1051,8 +1083,42 @@ export default function HomeScreen({ navigation }) {
       if (showLoader) {
         hidePageLoader();
       }
+
+      if (mountedRef.current && refreshPendingRef.current) {
+        refreshPendingRef.current = false;
+        loadRef.current?.({
+          showLoader: false,
+          force: true,
+        });
+      }
     }
   }
+
+  loadRef.current = load;
+
+  const triggerRefresh = React.useCallback(() => {
+    refreshPendingRef.current = true;
+
+    if (!hasLoadedRef.current || loadingRef.current) {
+      return null;
+    }
+
+    refreshPendingRef.current = false;
+
+    return loadRef.current?.({
+      showLoader: false,
+      force: true,
+    });
+  }, []);
+
+  const refreshIfDateChanged = React.useCallback(() => {
+    const currentDateKey = getDateKey(new Date());
+    if (!hasLoadedRef.current || lastLoadedDateKeyRef.current === currentDateKey) {
+      return false;
+    }
+    triggerRefresh();
+    return true;
+  }, [triggerRefresh]);
 
   /* ==========================================================
      INITIAL LOAD
@@ -1096,20 +1162,61 @@ export default function HomeScreen({ navigation }) {
 
   useEffect(() => {
     const unsubscribe = navigation.addListener("focus", () => {
+      if (refreshIfDateChanged()) {
+        return;
+      }
+
       if (!refreshPendingRef.current) {
         return;
       }
 
-      refreshPendingRef.current = false;
-
-      load({
-        showLoader: false,
-        force: true,
-      });
+      triggerRefresh();
     });
 
     return unsubscribe;
-  }, [navigation]);
+  }, [navigation, refreshIfDateChanged, triggerRefresh]);
+
+  /* ==========================================================
+     APP FOREGROUND & MIDNIGHT ROLLOVER
+  ========================================================== */
+
+  useEffect(() => {
+    mountedRef.current = true;
+    let midnightTimer = null;
+
+    const scheduleMidnightRefresh = () => {
+      if (midnightTimer) {
+        clearTimeout(midnightTimer);
+        midnightTimer = null;
+      }
+
+      const delay = getMsUntilNextLocalMidnight(new Date()) + 50;
+      midnightTimer = setTimeout(() => {
+        if (!mountedRef.current) {
+          return;
+        }
+        refreshIfDateChanged();
+        scheduleMidnightRefresh();
+      }, delay);
+    };
+
+    scheduleMidnightRefresh();
+
+    const subscription = AppState.addEventListener("change", (nextAppState) => {
+      if (nextAppState === "active") {
+        refreshIfDateChanged();
+        scheduleMidnightRefresh();
+      }
+    });
+
+    return () => {
+      mountedRef.current = false;
+      if (midnightTimer) {
+        clearTimeout(midnightTimer);
+      }
+      subscription?.remove?.();
+    };
+  }, [refreshIfDateChanged]);
 
   /* ==========================================================
      TRANSACTION CHANGES
@@ -1117,20 +1224,11 @@ export default function HomeScreen({ navigation }) {
 
   useEffect(() => {
     const off = events.on("transactionsChanged", () => {
-      refreshPendingRef.current = true;
-
-      if (hasLoadedRef.current) {
-        refreshPendingRef.current = false;
-
-        load({
-          showLoader: false,
-          force: true,
-        });
-      }
+      triggerRefresh();
     });
 
     return () => off();
-  }, []);
+  }, [triggerRefresh]);
 
   /* ==========================================================
      BILL CHANGES
@@ -1138,20 +1236,11 @@ export default function HomeScreen({ navigation }) {
 
   useEffect(() => {
     const offBills = events.on("billsChanged", () => {
-      refreshPendingRef.current = true;
-
-      if (hasLoadedRef.current) {
-        refreshPendingRef.current = false;
-
-        load({
-          showLoader: false,
-          force: true,
-        });
-      }
+      triggerRefresh();
     });
 
     return () => offBills();
-  }, []);
+  }, [triggerRefresh]);
 
   /* ==========================================================
      BUDGET CHANGES
@@ -1160,27 +1249,24 @@ export default function HomeScreen({ navigation }) {
   useEffect(() => {
     const off = events.on("budgetsChanged", async (id) => {
       if (id) {
-        dispatch(setSelectedBudgetId(String(id)));
+        const nextId = String(id);
+        selectedBudgetIdRef.current = nextId;
+        dispatch(setSelectedBudgetId(nextId));
       }
 
-      refreshPendingRef.current = true;
+      const bs = await triggerRefresh();
 
-      if (hasLoadedRef.current) {
-        refreshPendingRef.current = false;
-
-        const bs = await load({
-          showLoader: false,
-          force: true,
-        });
-
-        if (!id && bs?.length) {
-          dispatch(setSelectedBudgetId(String(bs[0]?.budget?.id)));
+      if (!id && bs?.length) {
+        const firstId = String(bs[0]?.budget?.id || "");
+        if (firstId) {
+          selectedBudgetIdRef.current = firstId;
+          dispatch(setSelectedBudgetId(firstId));
         }
       }
     });
 
     return () => off();
-  }, [dispatch]);
+  }, [dispatch, triggerRefresh]);
 
   /* ==========================================================
      DISPLAY DATA
@@ -2711,7 +2797,6 @@ const styles = StyleSheet.create({
   kpiValue: {
     fontSize: 13,
     fontWeight: "800",
-    fontVariant: ["tabular-nums"],
     marginTop: 2,
   },
   bannerBox: {
@@ -2848,7 +2933,6 @@ const styles = StyleSheet.create({
   pctText: {
     fontSize: 17,
     fontWeight: "900",
-    fontVariant: ["tabular-nums"],
     letterSpacing: -0.3,
   },
   pctSubText: {
@@ -2931,7 +3015,6 @@ const styles = StyleSheet.create({
   txAmountText: {
     fontSize: 14.5,
     fontWeight: "900",
-    fontVariant: ["tabular-nums"],
     letterSpacing: -0.3,
   },
   notCountedBadge: {
@@ -2994,7 +3077,6 @@ const styles = StyleSheet.create({
   billsHeroAmount: {
     fontSize: 22,
     fontWeight: "900",
-    fontVariant: ["tabular-nums"],
     letterSpacing: -0.5,
   },
   billsHeroRightBadges: {
@@ -3039,7 +3121,6 @@ const styles = StyleSheet.create({
   billMetricValue: {
     fontSize: 12.5,
     fontWeight: "800",
-    fontVariant: ["tabular-nums"],
   },
   billRowCard: {
     borderRadius: 15,
@@ -3086,7 +3167,6 @@ const styles = StyleSheet.create({
   billAmountText: {
     fontSize: 14,
     fontWeight: "900",
-    fontVariant: ["tabular-nums"],
   },
   billStatusPill: {
     flexDirection: "row",

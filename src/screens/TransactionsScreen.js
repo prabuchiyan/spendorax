@@ -27,8 +27,7 @@ import TransactionListItem from '../components/TransactionListItem';
 import CurrencyText from '../components/CurrencyText';
 import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 import CommonBottomSheetModal from '../components/CommonBottomSheetModal';
-import PageLoader from '../components/PageLoader';
-import { usePageLoader } from '../context/PageLoaderContext';
+import events from '../services/events';
 import { useTheme } from '../context/ThemeContext';
 import { useBalanceVisibility } from '../context/BalanceVisibilityContext';
 import {
@@ -81,7 +80,6 @@ const LIMIT = 30;
 export default function TransactionsScreen({ navigation }) {
   const { isDarkMode, theme } = useTheme();
   const { balanceVisible, toggleBalance } = useBalanceVisibility();
-  const { visible: loaderVisible, show: showLoader, hide: hideLoader } = usePageLoader();
   const dispatch = useAppDispatch();
   const { width: windowWidth } = useWindowDimensions();
   const insets = useSafeAreaInsets();
@@ -110,7 +108,11 @@ export default function TransactionsScreen({ navigation }) {
   const [isDeleting, setIsDeleting] = useState(false);
 
   const hasLoadedOnceRef = useRef(false);
-  const loaderActiveRef = useRef(false);
+  const dirtyRef = useRef(true);
+  const metaDirtyRef = useRef(true);
+  const hasLoadedMetaOnceRef = useRef(false);
+  const isFirstFilterEffectRef = useRef(true);
+  const loadingMoreRef = useRef(false);
   const requestSeqRef = useRef(0);
 
   const layout = useMemo(() => {
@@ -251,12 +253,9 @@ export default function TransactionsScreen({ navigation }) {
   }, [dispatch]);
 
   const loadTransactions = useCallback(
-    async ({ silent = false, showInitialOverlay = false } = {}) => {
+    async ({ silent = false } = {}) => {
       const seq = ++requestSeqRef.current;
-      if (showInitialOverlay && !hasLoadedOnceRef.current) {
-        loaderActiveRef.current = true;
-        showLoader();
-      } else if (!silent) {
+      if (!silent) {
         setIsFiltering(true);
       }
 
@@ -279,6 +278,7 @@ export default function TransactionsScreen({ navigation }) {
         setHasMore(Boolean(res?.hasMore));
         setPage(1);
         hasLoadedOnceRef.current = true;
+        dirtyRef.current = false;
         dispatch(setTransactions(nextItems));
       } catch (error) {
         if (seq !== requestSeqRef.current) return;
@@ -292,10 +292,6 @@ export default function TransactionsScreen({ navigation }) {
         if (seq === requestSeqRef.current) {
           setIsFiltering(false);
           setIsRefreshing(false);
-          if (loaderActiveRef.current) {
-            loaderActiveRef.current = false;
-            hideLoader();
-          }
         }
       }
     },
@@ -305,19 +301,33 @@ export default function TransactionsScreen({ navigation }) {
       activePeriod,
       sortMode,
       dispatch,
-      showLoader,
-      hideLoader,
     ]
   );
 
+  const loadTransactionsRef = useRef(loadTransactions);
+  loadTransactionsRef.current = loadTransactions;
+
+  const loadMetaRef = useRef(loadCategoriesAndSources);
+  loadMetaRef.current = loadCategoriesAndSources;
+
   useEffect(() => {
+    const offTx = events.on('transactionsChanged', () => {
+      dirtyRef.current = true;
+    });
+    const offCat = events.on('categoriesChanged', () => {
+      metaDirtyRef.current = true;
+      dirtyRef.current = true;
+    });
+    const offSrc = events.on('sourcesChanged', () => {
+      metaDirtyRef.current = true;
+      dirtyRef.current = true;
+    });
     return () => {
-      if (loaderActiveRef.current) {
-        loaderActiveRef.current = false;
-        hideLoader();
-      }
+      offTx?.();
+      offCat?.();
+      offSrc?.();
     };
-  }, [hideLoader]);
+  }, []);
 
   // Debounce live search input so typing feels smooth and immediate
   useEffect(() => {
@@ -328,40 +338,50 @@ export default function TransactionsScreen({ navigation }) {
   }, [searchInput]);
 
   useEffect(() => {
-    loadCategoriesAndSources();
-  }, [loadCategoriesAndSources]);
-
-  useEffect(() => {
-    loadTransactions({
-      showInitialOverlay: !hasLoadedOnceRef.current,
-    });
+    if (isFirstFilterEffectRef.current) {
+      isFirstFilterEffectRef.current = false;
+      return;
+    }
+    loadTransactions({ silent: false });
   }, [loadTransactions]);
 
   useFocusEffect(
     useCallback(() => {
       let active = true;
       const task = InteractionManager.runAfterInteractions(() => {
-        if (active) {
-          loadTransactions({ silent: true });
-          loadCategoriesAndSources();
+        if (!active) return;
+        if (!hasLoadedMetaOnceRef.current || metaDirtyRef.current) {
+          hasLoadedMetaOnceRef.current = true;
+          metaDirtyRef.current = false;
+          loadMetaRef.current?.();
+        }
+        if (!hasLoadedOnceRef.current || dirtyRef.current) {
+          loadTransactionsRef.current?.({
+            silent: hasLoadedOnceRef.current,
+          });
         }
       });
       return () => {
         active = false;
         task?.cancel?.();
       };
-    }, [loadTransactions, loadCategoriesAndSources])
+    }, [])
   );
 
   const handleRefresh = useCallback(() => {
     setIsRefreshing(true);
+    metaDirtyRef.current = false;
+    hasLoadedMetaOnceRef.current = true;
+    dirtyRef.current = true;
     loadCategoriesAndSources();
     loadTransactions({ silent: true });
   }, [loadCategoriesAndSources, loadTransactions]);
 
   const loadMore = useCallback(async () => {
-    if (!hasMore || loadingMore || isFiltering) return;
+    if (!hasMore || loadingMore || loadingMoreRef.current || isFiltering) return;
+    loadingMoreRef.current = true;
     setLoadingMore(true);
+    const seqAtStart = requestSeqRef.current;
     try {
       const res = await queryTransactionsWithSummary({
         limit: LIMIT,
@@ -372,25 +392,24 @@ export default function TransactionsScreen({ navigation }) {
         sortMode,
       });
 
+      if (seqAtStart !== requestSeqRef.current) return;
+
       const nextItems = res?.items || [];
       if (nextItems.length > 0) {
         setItems((prev) => {
           const existingIds = new Set(prev.map((x) => String(x.id)));
-          const merged = [
+          return [
             ...prev,
             ...nextItems.filter((x) => !existingIds.has(String(x.id))),
           ];
-          dispatch(setTransactions(merged));
-          return merged;
         });
         setPage((prev) => prev + 1);
       }
       setHasMore(Boolean(res?.hasMore));
-      if (res?.summary) setSummary(res.summary);
-      if (typeof res?.totalCount === 'number') setTotalCount(res.totalCount);
     } catch (error) {
       console.error('Error loading more transactions:', error);
     } finally {
+      loadingMoreRef.current = false;
       setLoadingMore(false);
     }
   }, [
@@ -402,8 +421,13 @@ export default function TransactionsScreen({ navigation }) {
     activeFilter,
     activePeriod,
     sortMode,
-    dispatch,
   ]);
+
+  const handleOpenActionSheet = useCallback((item) => {
+    setActionSheetItem(item);
+  }, []);
+
+  const keyExtractor = useCallback((item) => String(item.id), []);
 
   const handleEdit = useCallback(
     (item) => {
@@ -1171,12 +1195,12 @@ export default function TransactionsScreen({ navigation }) {
           toSource={toSource}
           isLast={isLast}
           showDate={sortMode === 'highest' || sortMode === 'lowest'}
-          onPress={() => handleEdit(item)}
-          onLongPress={() => setActionSheetItem(item)}
+          onPressItem={handleEdit}
+          onLongPressItem={handleOpenActionSheet}
         />
       );
     },
-    [categoryMap, sourceMap, sortMode, handleEdit]
+    [categoryMap, sourceMap, sortMode, handleEdit, handleOpenActionSheet]
   );
 
   const sheetCategory =
@@ -1192,7 +1216,7 @@ export default function TransactionsScreen({ navigation }) {
     <View style={[styles.container, { backgroundColor: palette.bg }]}>
       <SectionList
         sections={groupedTransactions}
-        keyExtractor={(item) => String(item.id)}
+        keyExtractor={keyExtractor}
         renderItem={renderItem}
         renderSectionHeader={renderSectionHeader}
         ListHeaderComponent={listHeader}
@@ -1200,9 +1224,10 @@ export default function TransactionsScreen({ navigation }) {
         stickySectionHeadersEnabled={false}
         keyboardShouldPersistTaps="handled"
         removeClippedSubviews={false}
-        initialNumToRender={15}
-        maxToRenderPerBatch={15}
-        windowSize={11}
+        initialNumToRender={12}
+        maxToRenderPerBatch={10}
+        updateCellsBatchingPeriod={50}
+        windowSize={7}
         onEndReached={loadMore}
         onEndReachedThreshold={0.2}
         refreshControl={
@@ -1699,7 +1724,7 @@ export default function TransactionsScreen({ navigation }) {
         confirmIcon="trash-can-outline"
       />
 
-      <PageLoader visible={loaderVisible} />
+
     </View>
   );
 }

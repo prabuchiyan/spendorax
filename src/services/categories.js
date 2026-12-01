@@ -1,10 +1,12 @@
 import { executeSql } from '../database/db';
+import events from './events';
 
 export async function createCategory({ name, type = 'expense', icon = null, color = null }) {
   const res = await executeSql(
     `INSERT INTO categories (name, type, icon, color) VALUES (?,?,?,?)`,
     [name, type, icon, color]
   );
+  events.emit('categoriesChanged', { action: 'create', id: res.insertId });
   return res.insertId;
 }
 
@@ -23,10 +25,12 @@ export async function updateCategory(id, { name, type, icon, color = null, is_ac
     `UPDATE categories SET name = ?, type = ?, icon = ?, color = ?, is_active = ? WHERE id = ?`,
     [name, type, icon, color, is_active ? 1 : 0, id]
   );
+  events.emit('categoriesChanged', { action: 'update', id });
 }
 
 export async function softDeleteCategory(id) {
   await executeSql(`UPDATE categories SET is_active = ? WHERE id = ?`, [0, id]);
+  events.emit('categoriesChanged', { action: 'delete', id });
 }
 
 export default { createCategory, getCategories, updateCategory, softDeleteCategory };

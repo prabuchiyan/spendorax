@@ -67,6 +67,8 @@ function TransactionListItem({
   hideAmount,
   onPress,
   onLongPress,
+  onPressItem,
+  onLongPressItem,
 }) {
   const { isDarkMode, theme } = useTheme();
   const { width } = useWindowDimensions();
@@ -172,8 +174,8 @@ function TransactionListItem({
   return (
     <TouchableOpacity
       activeOpacity={0.84}
-      onPress={onPress}
-      onLongPress={onLongPress}
+      onPress={onPressItem ? () => onPressItem(item) : onPress}
+      onLongPress={onLongPressItem ? () => onLongPressItem(item) : onLongPress}
       delayLongPress={260}
       style={{
         marginBottom: isLast ? 12 : 9,

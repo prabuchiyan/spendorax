@@ -178,7 +178,6 @@ const styles = StyleSheet.create({
   value: {
     fontSize: 14.5,
     fontWeight: '800',
-    fontVariant: ['tabular-nums'],
     color: Colors.text,
   },
 });

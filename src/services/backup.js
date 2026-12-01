@@ -12,6 +12,7 @@ import { getBills } from './bills';
 import { getLoans } from './loans';
 import { getNotifications, updateNotification, getNotificationByType } from '../database/notifications';
 import { rescheduleAll, syncBillNotifications } from './notificationService';
+import events from './events';
 
 const BACKUP_VERSION = 4;
 
@@ -2021,6 +2022,9 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
     }
 
     safeOnProgress(100, 'Restore completed successfully!');
+    events.emit('transactionsChanged', { action: 'restore' });
+    events.emit('categoriesChanged', { action: 'restore' });
+    events.emit('sourcesChanged', { action: 'restore' });
     await yieldToUI();
     return { success: true };
   } catch (error) {

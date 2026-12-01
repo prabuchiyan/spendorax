@@ -70,4 +70,8 @@ console.log('✓ BottomStatsBar consistency and safe area verified');
 // 7. FAB Clearance Above BottomStatsBar
 assert(homeContent.includes('paddingBottom: 144 + Math.max(insets?.bottom || 0, 8)'), 'ScrollView paddingBottom must clear BottomStatsBar and ContextualFAB');
 
+// 8. Proportional numerals on HomeScreen & BottomStatsBar amounts (no wide tabular-nums spacing)
+assert(!homeContent.includes('tabular-nums'), 'HomeScreen amounts must use proportional numerals without tabular-nums digit gaps');
+assert(!bottomBarContent.includes('tabular-nums'), 'BottomStatsBar amounts must use proportional numerals without tabular-nums digit gaps');
+
 console.log('✓ All HomeScreen Redesign tests passed successfully!');

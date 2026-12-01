@@ -1,6 +1,7 @@
 import { executeSql } from './db';
 import { createLoanTables } from './loanTables';
 import { Platform } from 'react-native';
+import events from '../services/events';
 
 export async function initDB() {
   try {
@@ -349,6 +350,15 @@ export async function initDB() {
     try { await executeSql('ALTER TABLE transactions ADD COLUMN is_counted INTEGER DEFAULT 1'); } catch (e) { }
     try { await executeSql("ALTER TABLE loans ADD COLUMN loan_direction TEXT DEFAULT 'BORROWED'"); } catch (e) { }
     try { await executeSql(`ALTER TABLE loans ADD COLUMN transaction_id INTEGER NULL`); } catch (e) { }
+
+    if (Platform.OS !== 'web') {
+      try {
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_transactions_transfer_group ON transactions(transfer_group_id);`);
+      } catch (e) {
+        // Ignore on unsupported SQLite shims
+      }
+    }
     // Seed defaults if empty (helpful for web/local dev)
     try {
       const cats = await executeSql('SELECT * FROM categories', []);
@@ -459,6 +469,9 @@ export async function clearAllTables() {
         localStorage.setItem(`${prefix}${table}_meta`, JSON.stringify({ nextId: 1 }));
       }
     }
+    events.emit('transactionsChanged', { action: 'clearAll' });
+    events.emit('categoriesChanged', { action: 'clearAll' });
+    events.emit('sourcesChanged', { action: 'clearAll' });
   } catch (e) {
     console.error('Clear DB failed', e);
     throw e;
