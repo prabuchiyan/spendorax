@@ -704,6 +704,7 @@ export default function HomeScreen({ navigation }) {
   const sourcesLoadedRef = React.useRef(
     Array.isArray(sources) && sources.length > 0,
   );
+  const sourcesVersionRef = React.useRef(0);
 
   /* ==========================================================
      CATEGORIES
@@ -751,6 +752,8 @@ export default function HomeScreen({ navigation }) {
       return sources;
     }
 
+    const startVersion = sourcesVersionRef.current;
+
     try {
       const loadedSources = await getSources(true);
 
@@ -758,12 +761,13 @@ export default function HomeScreen({ navigation }) {
 
       dispatch(setSources(safeSources));
 
-      sourcesLoadedRef.current = true;
+      sourcesLoadedRef.current = sourcesVersionRef.current === startVersion;
 
       return safeSources;
     } catch (error) {
       console.error("Home sources error:", error);
 
+      sourcesLoadedRef.current = false;
       dispatch(setSources([]));
 
       return [];
@@ -1278,6 +1282,20 @@ export default function HomeScreen({ navigation }) {
     });
 
     return () => off();
+  }, [triggerRefresh]);
+
+  /* ==========================================================
+     SOURCE CHANGES
+  ========================================================== */
+
+  useEffect(() => {
+    const offSources = events.on("sourcesChanged", () => {
+      sourcesVersionRef.current += 1;
+      sourcesLoadedRef.current = false;
+      triggerRefresh();
+    });
+
+    return () => offSources();
   }, [triggerRefresh]);
 
   /* ==========================================================
