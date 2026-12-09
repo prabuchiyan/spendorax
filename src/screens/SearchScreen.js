@@ -5,9 +5,9 @@ import {
   SectionList,
   TouchableOpacity,
   TextInput,
-  Modal,
   ScrollView,
-  Dimensions
+  Dimensions,
+  ActivityIndicator
 } from
   'react-native';
 import { getTransactions, getAdvancedSearchTransactions, getAvailableMonths } from '../services/transactions';
@@ -32,8 +32,9 @@ import { getDateKey } from '../utils/dateUtils';
 import TransactionListItem from '../components/TransactionListItem';
 import ContextualFAB from '../components/ContextualFAB';
 import SearchableItemPickerModal from '../components/SearchableItemPickerModal';
+import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 
-export default function SearchScreen({ navigation }) {
+export default function SearchScreen({ navigation, route }) {
   const { isDarkMode, theme } = useTheme();
   const dispatch = useAppDispatch();
   const reduxCategories = useCategories();
@@ -48,6 +49,12 @@ export default function SearchScreen({ navigation }) {
   const [isAdvancedModalVisible, setAdvancedModalVisible] = useState(false);
   const [showCategoryPickerModal, setShowCategoryPickerModal] = useState(false);
   const [showSourcePickerModal, setShowSourcePickerModal] = useState(false);
+  const [isSearching, setIsSearching] = useState(false);
+  const sectionListRef = useRef(null);
+  const shouldScrollToTopRef = useRef(false);
+  const handledOpenAdvancedRef = useRef(null);
+  const hasItemsRef = useRef(items.length > 0);
+  hasItemsRef.current = items.length > 0;
 
   const [advAmount, setAdvAmount] = useState(reduxFilter?.advAmount || '');
   const [advNote, setAdvNote] = useState(reduxFilter?.advNote || '');
@@ -76,7 +83,19 @@ export default function SearchScreen({ navigation }) {
     return sources.find(s => String(s.id) === String(advSourceId));
   }, [sources, advSourceId]);
 
-  const openAdvancedModal = () => {
+  const categoryMap = useMemo(() => {
+    const map = new Map();
+    categories.forEach((c) => map.set(String(c.id), c));
+    return map;
+  }, [categories]);
+
+  const sourceMap = useMemo(() => {
+    const map = new Map();
+    sources.forEach((s) => map.set(String(s.id), s));
+    return map;
+  }, [sources]);
+
+  const openAdvancedModal = useCallback(() => {
     if (reduxFilter) {
       setAdvAmount(reduxFilter.advAmount || '');
       setAdvNote(reduxFilter.advNote || '');
@@ -92,7 +111,33 @@ export default function SearchScreen({ navigation }) {
       setGroupByOption(reduxFilter.groupByOption || 'day');
     }
     setAdvancedModalVisible(true);
-  };
+  }, [reduxFilter]);
+
+  useEffect(() => {
+    const shouldOpen = Boolean(route?.params?.openAdvanced);
+    if (!shouldOpen) {
+      handledOpenAdvancedRef.current = null;
+      return;
+    }
+
+    const requestKey = route?.params?.openAdvancedRequestId ?? 'open';
+    if (handledOpenAdvancedRef.current === requestKey) return;
+    handledOpenAdvancedRef.current = requestKey;
+
+    openAdvancedModal();
+
+    if (typeof navigation?.setParams === 'function') {
+      navigation.setParams({
+        openAdvanced: undefined,
+        openAdvancedRequestId: undefined,
+      });
+    }
+  }, [
+    route?.params?.openAdvanced,
+    route?.params?.openAdvancedRequestId,
+    openAdvancedModal,
+    navigation,
+  ]);
   const formatMonth = (yyyyMm) => {
     if (!yyyyMm) return '';
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -134,7 +179,7 @@ export default function SearchScreen({ navigation }) {
           y: 0,
           animated,
         });
-      } catch (e) {}
+      } catch (e) { }
 
       const node = monthScrollRef.current.getScrollableNode?.() || monthScrollRef.current;
       if (node && typeof node.scrollLeft === 'number' && !animated) {
@@ -168,7 +213,7 @@ export default function SearchScreen({ navigation }) {
           y: 0,
           animated,
         });
-      } catch (e) {}
+      } catch (e) { }
 
       const node = yearScrollRef.current.getScrollableNode?.() || yearScrollRef.current;
       if (node && typeof node.scrollLeft === 'number' && !animated) {
@@ -217,11 +262,39 @@ export default function SearchScreen({ navigation }) {
     setAdvSourceId(null);
     setGroupByOption('day');
     dispatch(resetSearchFilter());
+    shouldScrollToTopRef.current = false;
     setSearchQuery('');
     dispatch(setFilteredTransactions([]));
+    setIsSearching(false);
     monthScrollRef.current?.scrollTo?.({ x: 0, animated: false });
     yearScrollRef.current?.scrollTo?.({ x: 0, animated: false });
+    try {
+      sectionListRef.current?.getScrollResponder?.()?.scrollTo?.({ y: 0, animated: false });
+    } catch (e) { }
   };
+
+  const resetScrollToTopIfNeeded = useCallback(() => {
+    if (shouldScrollToTopRef.current) {
+      shouldScrollToTopRef.current = false;
+      requestAnimationFrame(() => {
+        try {
+          sectionListRef.current?.getScrollResponder?.()?.scrollTo?.({ y: 0, animated: false });
+        } catch (err) { }
+      });
+    }
+  }, []);
+
+  const handleSearchQueryChange = useCallback((text) => {
+    if (text !== searchQuery) {
+      shouldScrollToTopRef.current = true;
+      if (text.trim().length >= 3 && text.trim().toLowerCase() !== 'advanced search active') {
+        setIsSearching(true);
+      } else {
+        setIsSearching(false);
+      }
+    }
+    setSearchQuery(text);
+  }, [searchQuery]);
 
   // ---------------------------------------------------------
   // SEARCH
@@ -263,7 +336,9 @@ export default function SearchScreen({ navigation }) {
       }
 
       if (q.length < 3) {
+        shouldScrollToTopRef.current = false;
         dispatch(setFilteredTransactions([]));
+        setIsSearching(false);
         return;
       }
 
@@ -322,22 +397,35 @@ export default function SearchScreen({ navigation }) {
 
         if (isActive) {
           dispatch(setFilteredTransactions(filtered));
+          setIsSearching(false);
+          resetScrollToTopIfNeeded();
         }
       } catch (e) {
         console.warn(e);
+        if (isActive) setIsSearching(false);
       }
     };
 
+    if (
+      searchQuery.trim().length >= 3 &&
+      searchQuery.trim().toLowerCase() !== 'advanced search active' &&
+      (shouldScrollToTopRef.current || !hasItemsRef.current)
+    ) {
+      setIsSearching(true);
+    }
     search();
 
     return () => { isActive = false; };
-  }, [searchQuery, categories, sources, refreshKey]);
+  }, [searchQuery, categories, sources, refreshKey, resetScrollToTopIfNeeded]);
 
   // ---------------------------------------------------------
   // ADVANCED SEARCH
   // ---------------------------------------------------------
 
   const fetchAdvanced = useCallback(async () => {
+    if (shouldScrollToTopRef.current || !hasItemsRef.current) {
+      setIsSearching(true);
+    }
     try {
       const activeAdv = reduxFilter?.isFilterActive ? reduxFilter : {
         advAmount,
@@ -391,8 +479,11 @@ export default function SearchScreen({ navigation }) {
       }
 
       dispatch(setFilteredTransactions(transactions));
+      resetScrollToTopIfNeeded();
     } catch (e) {
       console.warn(e);
+    } finally {
+      setIsSearching(false);
     }
   }, [
     reduxFilter,
@@ -407,7 +498,8 @@ export default function SearchScreen({ navigation }) {
     advEndDate,
     advCategoryId,
     advSourceId,
-    dispatch
+    dispatch,
+    resetScrollToTopIfNeeded
   ]);
 
   useEffect(() => {
@@ -418,6 +510,8 @@ export default function SearchScreen({ navigation }) {
 
   const handleAdvancedSearch = async () => {
     setAdvancedModalVisible(false);
+    shouldScrollToTopRef.current = true;
+    setIsSearching(true);
     dispatch(setSearchFilter({
       searchQuery: 'Advanced Search Active',
       advAmount,
@@ -442,12 +536,12 @@ export default function SearchScreen({ navigation }) {
   // EDIT
   // ---------------------------------------------------------
 
-  const handleEdit = (item) => {
+  const handleEdit = useCallback((item) => {
     navigation.navigate('TransactionAdd', {
       isEdit: true,
       transaction: item
     });
-  };
+  }, [navigation]);
 
   // ---------------------------------------------------------
   // TRANSACTION TYPE
@@ -517,12 +611,74 @@ export default function SearchScreen({ navigation }) {
         }
 
         return {
+          key: dateKey,
           title,
           dateKey,
           data: groups[dateKey]
         };
       });
   }, [items, groupByOption, reduxFilter?.isFilterActive, reduxFilter?.groupByOption]);
+
+  const renderItem = useCallback(({ item, index, section }) => {
+    const category = categoryMap.get(String(item.category_id));
+    const source = sourceMap.get(String(item.source_id));
+    const toSource = (item.type === 'transfer' || item.transfer_group_id)
+      ? sourceMap.get(String(item.toAccount || item.to_account))
+      : null;
+    const isLast = index === section.data.length - 1;
+
+    return (
+      <TransactionListItem
+        item={item}
+        category={category}
+        source={source}
+        toSource={toSource}
+        isLast={isLast}
+        onPress={() => handleEdit(item)}
+      />
+    );
+  }, [categoryMap, sourceMap, handleEdit]);
+
+  const renderSectionHeader = useCallback(({ section }) => (
+    <View
+      style={{
+        paddingTop: 10,
+        paddingBottom: 7,
+        backgroundColor: theme.isDark ? '#111827' : '#F8F9FB'
+      }}
+    >
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          justifyContent: 'space-between'
+        }}
+      >
+        <View>
+          <Text
+            style={{
+              fontSize: 13,
+              fontWeight: '900',
+              color: theme.isDark ? '#F3F4F6' : Colors.text,
+              textTransform: 'uppercase',
+              letterSpacing: 0.4
+            }}
+          >
+            {section.title}
+          </Text>
+          <Text
+            style={{
+              fontSize: 11,
+              color: Colors.muted,
+              marginTop: 2
+            }}
+          >
+            {section.data.length} {section.data.length === 1 ? 'transaction' : 'transactions'}
+          </Text>
+        </View>
+      </View>
+    </View>
+  ), [theme.isDark]);
 
   // ---------------------------------------------------------
   // SCREEN
@@ -610,7 +766,7 @@ export default function SearchScreen({ navigation }) {
 
           <TextInput
             value={searchQuery}
-            onChangeText={setSearchQuery}
+            onChangeText={handleSearchQueryChange}
             placeholder="Search transactions..."
             placeholderTextColor="#9CA3AF"
             autoCorrect={false}
@@ -626,10 +782,7 @@ export default function SearchScreen({ navigation }) {
 
           {searchQuery.length > 0 &&
             <TouchableOpacity
-              onPress={() => {
-                setSearchQuery('');
-                clearAdvancedSearch();
-              }}
+              onPress={clearAdvancedSearch}
               activeOpacity={0.7}
               style={{
                 padding: 3
@@ -645,41 +798,71 @@ export default function SearchScreen({ navigation }) {
         </View>
       </View>
 
-      {/* RESULT COUNT */}
-
-      {searchQuery.trim().length >= 3 &&
-        items.length > 0 &&
+      {/* RESULT COUNT & LOADING INDICATOR */}
+      {isSearching ? (
         <View
           style={{
             paddingHorizontal: Spacing.s,
             paddingTop: 12,
-            paddingBottom: 2
-          }}>
-
+            paddingBottom: 4,
+            flexDirection: 'row',
+            alignItems: 'center',
+          }}
+        >
+          <ActivityIndicator size="small" color={Colors.primary} style={{ marginRight: 8 }} />
           <Text
             style={{
               fontSize: 12,
               color: Colors.muted,
-              fontWeight: '600'
-            }}>
-
-            {items.length}{' '}
-            {items.length === 1 ?
-              'transaction' :
-              'transactions'} found
+              fontWeight: '600',
+            }}
+          >
+            Filtering transactions...
           </Text>
         </View>
-      }
+      ) : (
+        searchQuery.trim().length >= 3 &&
+        items.length > 0 && (
+          <View
+            style={{
+              paddingHorizontal: Spacing.s,
+              paddingTop: 12,
+              paddingBottom: 2,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 12,
+                color: Colors.muted,
+                fontWeight: '600',
+              }}
+            >
+              {items.length}{' '}
+              {items.length === 1 ?
+                'transaction' :
+                'transactions'} found
+            </Text>
+          </View>
+        )
+      )}
 
       {/* RESULTS */}
 
       <SectionList
+        ref={sectionListRef}
         sections={groupedResults}
-        keyExtractor={(item) =>
-          String(item.id)
+        keyExtractor={(item, index) =>
+          item.id ? `tx-${item.id}` : `idx-${index}`
         }
         showsVerticalScrollIndicator={false}
         stickySectionHeadersEnabled={false}
+        removeClippedSubviews={false}
+        initialNumToRender={15}
+        maxToRenderPerBatch={15}
+        windowSize={11}
+        updateCellsBatchingPeriod={50}
+        renderSectionHeader={renderSectionHeader}
+        renderItem={renderItem}
 
         contentContainerStyle={{
           paddingHorizontal: Spacing.s,
@@ -747,113 +930,37 @@ export default function SearchScreen({ navigation }) {
             </Text>
           </View>
         }
+      />
 
-        /* DATE HEADER */
-
-        renderSectionHeader={({ section }) =>
-          <View
-            style={{
-              paddingTop: 10,
-              paddingBottom: 7,
-              backgroundColor: '#F8F9FB'
-            }}>
-
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between'
-              }}>
-
-              <View>
-                <Text
-                  style={{
-                    fontSize: 13,
-                    fontWeight: '900',
-                    color: Colors.text,
-                    textTransform: 'uppercase',
-                    letterSpacing: 0.4
-                  }}>
-
-                  {section.title}
-                </Text>
-
-                <Text
-                  style={{
-                    fontSize: 11,
-                    color: Colors.muted,
-                    marginTop: 2
-                  }}>
-
-                  {section.data.length}{' '}
-                  {section.data.length === 1 ?
-                    'transaction' :
-                    'transactions'}
-                </Text>
-              </View>
-            </View>
-          </View>
-        }
-
-        /* TRANSACTION CARD */
-
-        renderItem={({
-          item,
-          index,
-          section
-        }) => {
-          const category =
-            categories.find(
-              (x) =>
-                String(x.id) ===
-                String(item.category_id)
-            );
-
-          const source =
-            sources.find(
-              (x) =>
-                String(x.id) ===
-                String(item.source_id)
-            );
-
-          const toSource = item.type === 'transfer' || item.transfer_group_id
-            ? sources.find(
-              (x) => String(x.id) === String(item.toAccount || item.to_account)
-            )
-            : null;
-
-          const isLast =
-            index ===
-            section.data.length - 1;
-
-          return (
-            <TransactionListItem
-              item={item}
-              category={category}
-              source={source}
-              toSource={toSource}
-              isLast={isLast}
-              onPress={() => handleEdit(item)} />);
-
-
-        }} />
-
-      <Modal
+      <ResponsiveBottomSheet
         visible={isAdvancedModalVisible}
+        avoidKeyboard
         animationType="slide"
-        transparent={true}
+        maxHeightRatio={0.9}
         onRequestClose={() => setAdvancedModalVisible(false)}
+        sheetStyle={{
+          backgroundColor: theme.cardBg,
+          borderTopLeftRadius: 28,
+          borderTopRightRadius: 28,
+          paddingHorizontal: 20,
+          paddingTop: 18,
+          paddingBottom: 16,
+        }}
       >
-        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' }}>
-          <View style={{ backgroundColor: theme.cardBg, borderTopLeftRadius: 28, borderTopRightRadius: 28, paddingHorizontal: 24, paddingVertical: 20, maxHeight: '92%' }}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
+        {({ maxHeight }) => (
+          <>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
               <Text style={{ fontSize: 22, fontWeight: '800', color: Colors.text, letterSpacing: -0.5 }}>Advanced Filters</Text>
               <TouchableOpacity onPress={() => setAdvancedModalVisible(false)} style={{ backgroundColor: '#F3F4F6', padding: 6, borderRadius: 20 }}>
                 <MaterialCommunityIcons name="close" size={22} color="#6B7280" />
               </TouchableOpacity>
             </View>
 
-            <ScrollView showsVerticalScrollIndicator={false}>
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              style={{ flexGrow: 0, flexShrink: 1, maxHeight: Math.max(120, maxHeight - 82) }}
+            >
 
               <Text style={{ fontSize: 13, fontWeight: '700', textTransform: 'uppercase', color: '#6B7280', letterSpacing: 0.8, marginBottom: 12 }}>Transaction Type</Text>
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', marginBottom: 24 }}>
@@ -1160,9 +1267,9 @@ export default function SearchScreen({ navigation }) {
               </View>
 
             </ScrollView>
-          </View>
-        </View>
-      </Modal>
+          </>
+        )}
+      </ResponsiveBottomSheet>
 
       <MuiDateTimePicker
         visible={!!datePickerTarget}
@@ -1239,6 +1346,9 @@ export default function SearchScreen({ navigation }) {
         onSelect={(id) => setAdvSourceId(id)}
         allLabel="All Accounts"
         allIcon="wallet-outline"
+        defaultIcon="cash"
+        itemSingular="account"
+        itemPlural="accounts"
       />
 
       {/* CATEGORY PICKER MODAL */}
@@ -1252,6 +1362,9 @@ export default function SearchScreen({ navigation }) {
         onSelect={(id) => setAdvCategoryId(id)}
         allLabel="All Categories"
         allIcon="tag-multiple-outline"
+        defaultIcon="tag"
+        itemSingular="category"
+        itemPlural="categories"
       />
     </View>);
 

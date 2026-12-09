@@ -25,7 +25,8 @@ export const formatDate = (dateString) => {
 
 export const getLabelForDate = (d, periodType) => {
   if (!(d instanceof Date) || isNaN(d.getTime())) return '';
-  const type = periodType.replace(/ly$/, ''); // daily -> day, monthly -> month
+  const rawType = String(periodType || '').toLowerCase();
+  const type = rawType === 'daily' ? 'day' : rawType.replace(/ly$/, ''); // daily -> day, monthly -> month
   
   if (type === 'day' || type === 'daily') {
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -130,8 +131,35 @@ export const getBoundsForPeriods = (periods, periodType) => {
   };
 };
 
-export const getDateKey = (dateValue) => {
-  const date = new Date(dateValue);
+export const getDateKey = (dateValue = new Date()) => {
+  const date = dateValue == null ? new Date() : new Date(dateValue);
   if (isNaN(date.getTime())) return '';
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+};
+
+/**
+ * Returns the local calendar YYYY-MM key for the provided date (defaults to now).
+ */
+export const getLocalMonthKey = (dateValue = new Date()) => {
+  const date = dateValue == null ? new Date() : new Date(dateValue);
+  if (Number.isNaN(date.getTime())) return '';
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+};
+
+/**
+ * Returns milliseconds remaining from referenceDate until the next local midnight (00:00:00.000).
+ */
+export const getMsUntilNextLocalMidnight = (referenceDate = new Date()) => {
+  const ref = referenceDate == null ? new Date() : new Date(referenceDate);
+  const safeRef = Number.isNaN(ref.getTime()) ? new Date() : ref;
+  const nextMidnight = new Date(
+    safeRef.getFullYear(),
+    safeRef.getMonth(),
+    safeRef.getDate() + 1,
+    0,
+    0,
+    0,
+    0
+  );
+  return Math.max(0, nextMidnight.getTime() - safeRef.getTime());
 };

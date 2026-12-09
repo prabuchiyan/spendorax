@@ -1,10 +1,12 @@
 import { executeSql } from '../database/db';
+import events from './events';
 
 export async function createSource({ name, type = null, initial_balance = 0, icon = null, color = null }) {
   const res = await executeSql(
     `INSERT INTO sources (name, type, initial_balance, icon, color) VALUES (?,?,?,?,?)`,
     [name, type, initial_balance, icon, color]
   );
+  events.emit('sourcesChanged', { action: 'create', id: res.insertId });
   return res.insertId;
 }
 
@@ -23,10 +25,12 @@ export async function updateSource(id, { name, type, initial_balance = 0, icon =
     `UPDATE sources SET name = ?, type = ?, initial_balance = ?, icon = ?, is_active = ?, color = ? WHERE id = ?`,
     [name, type, initial_balance, icon, is_active ? 1 : 0, color, id]
   );
+  events.emit('sourcesChanged', { action: 'update', id });
 }
 
 export async function deleteSource(id) {
   await executeSql(`DELETE FROM sources WHERE id = ?`, [id]);
+  events.emit('sourcesChanged', { action: 'delete', id });
 }
 
 export default { createSource, getSources, updateSource, deleteSource };

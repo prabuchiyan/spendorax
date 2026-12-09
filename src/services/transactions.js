@@ -269,14 +269,22 @@ export async function getTransactionsPaginated({
       }));
 
       if (filterType === "expense") {
-        result = result.filter((t) => t.type === "expense");
+        result = result.filter((t) =>
+          sourceId !== null && sourceId !== undefined
+            ? t.type === "expense"
+            : t.type === "expense" && !t.transfer_group_id && t.is_transfer !== 1,
+        );
       } else if (filterType === "income") {
-        result = result.filter((t) => t.type === "income");
+        result = result.filter((t) =>
+          sourceId !== null && sourceId !== undefined
+            ? t.type === "income"
+            : t.type === "income" && !t.transfer_group_id && t.is_transfer !== 1,
+        );
       } else if (filterType === "transfer") {
         result = result.filter(
           (t) =>
             t.type === "transfer" ||
-            t.transfer_group_id !== null ||
+            Boolean(t.transfer_group_id) ||
             t.is_transfer === 1,
         );
       }
@@ -358,18 +366,26 @@ export async function getTransactionsPaginated({
     `;
 
     if (filterType === "expense") {
-      conditions.push(`t.type = 'expense'`);
+      if (sourceId !== null && sourceId !== undefined) {
+        conditions.push(`t.type = 'expense'`);
+      } else {
+        conditions.push(`t.type = 'expense' AND (t.transfer_group_id IS NULL OR t.transfer_group_id = '')`);
+      }
     } else if (filterType === "income") {
-      conditions.push(`t.type = 'income'`);
+      if (sourceId !== null && sourceId !== undefined) {
+        conditions.push(`t.type = 'income'`);
+      } else {
+        conditions.push(`t.type = 'income' AND (t.transfer_group_id IS NULL OR t.transfer_group_id = '')`);
+      }
     } else if (filterType === "transfer") {
-      conditions.push(`t.transfer_group_id IS NOT NULL`);
+      conditions.push(`((t.transfer_group_id IS NOT NULL AND t.transfer_group_id != '') OR LOWER(t.type) = 'transfer')`);
     }
 
     if (sourceId !== null && sourceId !== undefined) {
       conditions.push(`t.source_id = ?`);
       params.push(Number(sourceId));
     } else if (filterType === "all" || filterType === "transfer") {
-      conditions.push(`(t.transfer_group_id IS NULL OR t.direction = 'debit' OR (t.direction IS NULL AND t.type = 'expense'))`);
+      conditions.push(`(t.transfer_group_id IS NULL OR t.transfer_group_id = '' OR t.direction = 'debit' OR (t.direction IS NULL AND t.type = 'expense'))`);
     }
 
     if (searchQuery && searchQuery.trim().length > 0) {
@@ -677,61 +693,128 @@ export async function updateTransfer({
 
 export async function getTransactionNoteSuggestions() {
   if (Platform.OS === "web") {
-    const transactionsRes = await executeSql("SELECT * FROM transactions");
+    const transactionsRes = await executeSql("SELECT * FROM transactions ORDER BY date DESC, id DESC");
     const categoriesRes = await executeSql("SELECT * FROM categories");
     const categories = [];
     for (let i = 0; i < categoriesRes.rows.length; i++) {
       categories.push(categoriesRes.rows.item(i));
     }
-    const map = {};
+    const allTxs = [];
     for (let i = 0; i < transactionsRes.rows.length; i++) {
-      const tx = transactionsRes.rows.item(i);
+      allTxs.push(transactionsRes.rows.item(i));
+    }
+
+    const nonTransferMap = {};
+    const transferGroups = new Map();
+
+    for (const tx of allTxs) {
       if (!tx.notes || !tx.notes.trim()) continue;
 
-      const category = categories.find(
-        (c) => String(c.id) === String(tx.category_id),
-      );
-      const key = `${tx.category_id ?? "uncategorized"}_${tx.notes.toLowerCase()}`;
-
-      if (!map[key]) {
-        map[key] = {
-          notes: tx.notes,
-          category_id: tx.category_id ?? null,
-          category_name: category?.name ?? "Uncategorized",
-          icon: category?.icon ?? "currency-inr",
-          color: category?.color ?? "#4B7CF3",
-          usage_count: 1,
-          last_used: tx.date,
-        };
+      if (tx.transfer_group_id) {
+        if (!transferGroups.has(tx.transfer_group_id)) {
+          transferGroups.set(tx.transfer_group_id, {
+            notes: tx.notes,
+            fromAccount: null,
+            toAccount: null,
+            date: tx.date,
+          });
+        }
+        const grp = transferGroups.get(tx.transfer_group_id);
+        if (tx.direction === "debit" || (tx.type === "expense" && tx.direction !== "credit")) {
+          grp.fromAccount = tx.source_id;
+        } else if (tx.direction === "credit" || (tx.type === "income" && tx.direction !== "debit")) {
+          grp.toAccount = tx.source_id;
+        }
       } else {
-        map[key].usage_count++;
-        if (new Date(tx.date) > new Date(map[key].last_used)) {
-          map[key].last_used = tx.date;
+        const category = categories.find(
+          (c) => String(c.id) === String(tx.category_id),
+        );
+        const txType = tx.type || "expense";
+        const key = `${txType}_${tx.notes.toLowerCase().trim()}`;
+        if (!nonTransferMap[key]) {
+          nonTransferMap[key] = {
+            notes: tx.notes,
+            category_id: tx.category_id ?? null,
+            category_name: category?.name ?? "Uncategorized",
+            icon: category?.icon ?? "currency-inr",
+            color: category?.color ?? "#4B7CF3",
+            source_id: null, // Source selection only applies on transfer type
+            to_account: null,
+            type: txType,
+            usage_count: 1,
+            last_used: tx.date,
+          };
+        } else {
+          nonTransferMap[key].usage_count++;
+          if (new Date(tx.date) > new Date(nonTransferMap[key].last_used)) {
+            nonTransferMap[key].last_used = tx.date;
+            if (tx.category_id) nonTransferMap[key].category_id = tx.category_id;
+          }
         }
       }
     }
-    return Object.values(map).sort((a, b) => {
+
+    const transferNotesMap = new Map();
+    for (const [groupId, grp] of transferGroups.entries()) {
+      if (!grp.fromAccount || !grp.toAccount || grp.fromAccount === grp.toAccount) continue;
+      const noteKey = grp.notes.toLowerCase().trim();
+      if (!transferNotesMap.has(noteKey)) {
+        transferNotesMap.set(noteKey, {
+          notes: grp.notes,
+          type: "transfer",
+          source_id: grp.fromAccount,
+          to_account: grp.toAccount,
+          category_id: null,
+          category_name: "Transfer",
+          icon: "swap-horizontal",
+          color: "#3B82F6",
+          usage_count: 1,
+          last_used: grp.date,
+        });
+      } else {
+        const existing = transferNotesMap.get(noteKey);
+        existing.usage_count++;
+        if (new Date(grp.date) > new Date(existing.last_used)) {
+          existing.last_used = grp.date;
+          existing.source_id = grp.fromAccount;
+          existing.to_account = grp.toAccount;
+        }
+      }
+    }
+
+    const allSuggestions = [
+      ...Object.values(nonTransferMap),
+      ...Array.from(transferNotesMap.values()),
+    ];
+
+    return allSuggestions.sort((a, b) => {
       if (b.usage_count !== a.usage_count) return b.usage_count - a.usage_count;
       return new Date(b.last_used) - new Date(a.last_used);
     });
   }
 
-  const query = `
-    SELECT t.category_id, t.notes, MAX(t.date) as last_used, COUNT(*) as usage_count, c.name as category_name, c.icon, c.color
-    FROM transactions t
-    LEFT JOIN categories c ON t.category_id = c.id
-    WHERE t.notes IS NOT NULL AND t.notes != ''
-    GROUP BY t.category_id, lower(t.notes)
-    ORDER BY usage_count DESC, last_used DESC
-  `;
   try {
-    const res = await executeSql(query);
-    const rows = [];
+    // 1. Non-transfer suggestions (Expense & Income)
+    const nonTransferQuery = `
+      SELECT t.category_id, t.type, t.notes,
+             MAX(t.date) as last_used, COUNT(*) as usage_count,
+             c.name as category_name, c.icon, c.color
+      FROM transactions t
+      LEFT JOIN categories c ON t.category_id = c.id
+      WHERE t.notes IS NOT NULL AND t.notes != '' AND (t.transfer_group_id IS NULL OR t.transfer_group_id = '')
+      GROUP BY lower(t.notes), t.type
+      ORDER BY usage_count DESC, last_used DESC
+    `;
+    const res = await executeSql(nonTransferQuery);
+    const suggestions = [];
     for (let i = 0; i < res.rows.length; i++) {
       const item = res.rows.item(i);
-      rows.push({
+      suggestions.push({
         notes: item.notes,
         category_id: item.category_id,
+        source_id: null, // Source selection only applies on transfer type
+        to_account: null,
+        type: item.type || "expense",
         category_name: item.category_name || "Uncategorized",
         icon: item.icon || "currency-inr",
         color: item.color || "#4B7CF3",
@@ -739,7 +822,67 @@ export async function getTransactionNoteSuggestions() {
         last_used: item.last_used,
       });
     }
-    return rows;
+
+    // 2. Transfer suggestions (With distinct Debit / From and Credit / To accounts)
+    const transferQuery = `
+      SELECT transfer_group_id, source_id, direction, type, notes, date
+      FROM transactions
+      WHERE notes IS NOT NULL AND notes != '' AND transfer_group_id IS NOT NULL AND transfer_group_id != ''
+      ORDER BY date DESC, id DESC
+    `;
+    const tRes = await executeSql(transferQuery);
+    const transferGroups = new Map();
+    for (let i = 0; i < tRes.rows.length; i++) {
+      const row = tRes.rows.item(i);
+      if (!transferGroups.has(row.transfer_group_id)) {
+        transferGroups.set(row.transfer_group_id, {
+          notes: row.notes,
+          fromAccount: null,
+          toAccount: null,
+          date: row.date,
+        });
+      }
+      const grp = transferGroups.get(row.transfer_group_id);
+      if (row.direction === "debit" || (row.type === "expense" && row.direction !== "credit")) {
+        grp.fromAccount = row.source_id;
+      } else if (row.direction === "credit" || (row.type === "income" && row.direction !== "debit")) {
+        grp.toAccount = row.source_id;
+      }
+    }
+
+    const transferNotesMap = new Map();
+    for (const [groupId, grp] of transferGroups.entries()) {
+      if (!grp.fromAccount || !grp.toAccount || grp.fromAccount === grp.toAccount) continue;
+      const noteKey = grp.notes.toLowerCase().trim();
+      if (!transferNotesMap.has(noteKey)) {
+        transferNotesMap.set(noteKey, {
+          notes: grp.notes,
+          type: "transfer",
+          source_id: grp.fromAccount,
+          to_account: grp.toAccount,
+          category_id: null,
+          category_name: "Transfer",
+          icon: "swap-horizontal",
+          color: "#3B82F6",
+          usage_count: 1,
+          last_used: grp.date,
+        });
+      } else {
+        const existing = transferNotesMap.get(noteKey);
+        existing.usage_count++;
+        if (new Date(grp.date) > new Date(existing.last_used)) {
+          existing.last_used = grp.date;
+          existing.source_id = grp.fromAccount;
+          existing.to_account = grp.toAccount;
+        }
+      }
+    }
+
+    const all = [...suggestions, ...Array.from(transferNotesMap.values())];
+    return all.sort((a, b) => {
+      if (b.usage_count !== a.usage_count) return b.usage_count - a.usage_count;
+      return new Date(b.last_used) - new Date(a.last_used);
+    });
   } catch (error) {
     console.error("getTransactionNoteSuggestions SQL error:", error);
     return [];
@@ -1277,5 +1420,326 @@ export async function getAdvancedSearchTransactions(params) {
   } catch (error) {
     console.error("getAdvancedSearchTransactions error:", error);
     return [];
+  }
+}
+
+function sqlRowsToArray(res) {
+  const arr = [];
+  if (!res?.rows) return arr;
+  for (let i = 0; i < res.rows.length; i++) {
+    arr.push(res.rows.item(i));
+  }
+  return arr;
+}
+
+function getQuickPeriodRange(period, referenceDate = new Date()) {
+  if (!period || period === "all") return null;
+  const now = new Date(referenceDate);
+  if (period === "today") {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+    return { startMs: start.getTime(), endMs: end.getTime() };
+  }
+  if (period === "week") {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6, 0, 0, 0, 0);
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+    return { startMs: start.getTime(), endMs: end.getTime() };
+  }
+  if (period === "month") {
+    const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+    const end = new Date(now.getFullYear(), now.getMonth() + 1, 1, 0, 0, 0, 0);
+    return { startMs: start.getTime(), endMs: end.getTime() };
+  }
+  return null;
+}
+
+let queryDataRevision = 0;
+let lastQueryCache = null;
+
+export function invalidateTransactionsQueryCache() {
+  queryDataRevision += 1;
+  lastQueryCache = null;
+}
+
+if (events && typeof events.on === "function") {
+  events.on("transactionsChanged", invalidateTransactionsQueryCache);
+  events.on("categoriesChanged", invalidateTransactionsQueryCache);
+  events.on("sourcesChanged", invalidateTransactionsQueryCache);
+}
+
+const EN_IN_SEARCH_DATE_FORMATTER =
+  typeof Intl !== "undefined" && typeof Intl.DateTimeFormat === "function"
+    ? new Intl.DateTimeFormat("en-IN", {
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+      })
+    : null;
+
+function formatSearchDateEnIn(dateObj) {
+  if (!dateObj) return "";
+  try {
+    if (EN_IN_SEARCH_DATE_FORMATTER) {
+      return EN_IN_SEARCH_DATE_FORMATTER.format(dateObj).toLowerCase();
+    }
+  } catch (_) {
+    // Fallback below if Intl formatter throws in constrained runtimes
+  }
+  return dateObj
+    .toLocaleDateString("en-IN", {
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    })
+    .toLowerCase();
+}
+
+function yieldToEventLoop() {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+export async function queryTransactionsWithSummary({
+  limit = 30,
+  offset = 0,
+  searchQuery = "",
+  filterType = "all",
+  period = "all",
+  sortMode = "newest",
+} = {}) {
+  try {
+    const safeOffset = Math.max(0, Number(offset || 0));
+    const safeLimit = Math.max(1, Number(limit || 30));
+    const normalizedPeriod = String(period || "all");
+    const normalizedFilter = String(filterType || "all");
+    const normalizedSort = String(sortMode || "newest");
+    const trimmedQuery = String(searchQuery || "").trim().toLowerCase();
+    const cacheKey = `${normalizedPeriod}|${normalizedFilter}|${normalizedSort}|${trimmedQuery}`;
+
+    if (
+      safeOffset > 0 &&
+      lastQueryCache &&
+      lastQueryCache.revision === queryDataRevision &&
+      lastQueryCache.key === cacheKey
+    ) {
+      const cachedItems = lastQueryCache.sorted.slice(safeOffset, safeOffset + safeLimit);
+      return {
+        items: cachedItems,
+        totalCount: lastQueryCache.totalCount,
+        hasMore: safeOffset + cachedItems.length < lastQueryCache.totalCount,
+        summary: lastQueryCache.summary,
+      };
+    }
+
+    const periodRange = getQuickPeriodRange(normalizedPeriod);
+    let txQueryPromise;
+
+    if (Platform.OS !== "web" && periodRange) {
+      // Pad UTC date bounds by +/- 48 hours so timezone offsets around midnight never miss records
+      const startBound = new Date(periodRange.startMs - 48 * 3600 * 1000).toISOString().slice(0, 10);
+      const endBound = new Date(periodRange.endMs + 48 * 3600 * 1000).toISOString().slice(0, 10);
+      txQueryPromise = executeSql(
+        `SELECT * FROM transactions
+         WHERE (date >= ? AND date < ?)
+            OR date IS NULL
+            OR date NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+            OR (
+              transfer_group_id IS NOT NULL
+              AND transfer_group_id != ''
+              AND transfer_group_id IN (
+                SELECT transfer_group_id FROM transactions WHERE date >= ? AND date < ?
+              )
+            )`,
+        [startBound, endBound, startBound, endBound]
+      );
+    } else {
+      txQueryPromise = executeSql("SELECT * FROM transactions");
+    }
+
+    const [txRes, catRes, srcRes] = await Promise.all([
+      txQueryPromise,
+      executeSql("SELECT * FROM categories"),
+      executeSql("SELECT * FROM sources"),
+    ]);
+
+    const rawTransactions = sqlRowsToArray(txRes);
+    const categories = sqlRowsToArray(catRes);
+    const sources = sqlRowsToArray(srcRes);
+
+    if (rawTransactions.length > 500) {
+      await yieldToEventLoop();
+    }
+
+    const categoryNameById = new Map();
+    categories.forEach((c) => categoryNameById.set(String(c.id), c.name || ""));
+
+    const sourceNameById = new Map();
+    sources.forEach((s) => sourceNameById.set(String(s.id), s.name || ""));
+
+    const transferGroupBuckets = new Map();
+    const canonicalTransactions = [];
+
+    for (const t of rawTransactions) {
+      const groupId = t.transfer_group_id ? String(t.transfer_group_id).trim() : "";
+      if (groupId) {
+        if (!transferGroupBuckets.has(groupId)) {
+          transferGroupBuckets.set(groupId, []);
+        }
+        transferGroupBuckets.get(groupId).push(t);
+      } else {
+        const rawType = String(t.type || "expense").toLowerCase();
+        const normalizedType =
+          rawType === "transfer" || t.is_transfer === 1 ? "transfer" : rawType === "income" ? "income" : "expense";
+        canonicalTransactions.push({
+          ...t,
+          type: normalizedType,
+          category_name: categoryNameById.get(String(t.category_id)) || null,
+          source_name: sourceNameById.get(String(t.source_id)) || null,
+          to_source_name: t.toAccount ? sourceNameById.get(String(t.toAccount)) || null : null,
+        });
+      }
+    }
+
+    for (const [, pairRows] of transferGroupBuckets.entries()) {
+      const debit = pairRows.find((r) => r.direction === "debit" || r.type === "expense") || pairRows[0];
+      const credit = pairRows.find(
+        (r) => r.id !== debit?.id && (r.direction === "credit" || r.type === "income"),
+      ) || pairRows.find((r) => r.id !== debit?.id);
+
+      const fromId = debit?.source_id ?? pairRows[0]?.source_id ?? null;
+      const toId = credit?.source_id ?? null;
+
+      canonicalTransactions.push({
+        ...(debit || pairRows[0]),
+        type: "transfer",
+        category_name: categoryNameById.get(String((debit || pairRows[0])?.category_id)) || null,
+        source_id: fromId,
+        source_name: fromId != null ? sourceNameById.get(String(fromId)) || null : null,
+        toAccount: toId,
+        to_source_name: toId != null ? sourceNameById.get(String(toId)) || null : null,
+        amount: debit?.amount ?? credit?.amount ?? pairRows[0]?.amount ?? 0,
+        is_transfer: 1,
+      });
+    }
+
+    const dateMsMap = new WeakMap();
+
+    const scopedTransactions = canonicalTransactions.filter((item) => {
+      const parsedDate = parseTransactionDate(item.date);
+      const dateMs = parsedDate ? parsedDate.getTime() : 0;
+
+      if (periodRange) {
+        if (!parsedDate) return false;
+        if (dateMs < periodRange.startMs || dateMs >= periodRange.endMs) {
+          return false;
+        }
+      }
+
+      dateMsMap.set(item, dateMs);
+
+      if (trimmedQuery.length > 0) {
+        const notes = String(item.notes || "").toLowerCase();
+        const catName = String(item.category_name || "").toLowerCase();
+        const srcName = String(item.source_name || "").toLowerCase();
+        const toSrcName = String(item.to_source_name || "").toLowerCase();
+        const amtText = String(item.amount ?? "").toLowerCase();
+        const dateText = parsedDate ? formatSearchDateEnIn(parsedDate) : "";
+
+        if (
+          !notes.includes(trimmedQuery) &&
+          !catName.includes(trimmedQuery) &&
+          !srcName.includes(trimmedQuery) &&
+          !toSrcName.includes(trimmedQuery) &&
+          !amtText.includes(trimmedQuery) &&
+          !dateText.includes(trimmedQuery)
+        ) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+
+    const summary = scopedTransactions.reduce(
+      (acc, item) => {
+        const amount = Number(item.amount || 0);
+        const isCounted = item.is_counted !== 0;
+        acc.allCount += 1;
+        if (!isCounted) acc.uncountedCount += 1;
+
+        if (item.type === "expense") {
+          acc.expenseCount += 1;
+          if (isCounted) acc.totalExpense += amount;
+        } else if (item.type === "income") {
+          acc.incomeCount += 1;
+          if (isCounted) acc.totalIncome += amount;
+        } else if (item.type === "transfer") {
+          acc.transferCount += 1;
+          if (isCounted) acc.totalTransfer += amount;
+        }
+        return acc;
+      },
+      {
+        allCount: 0,
+        expenseCount: 0,
+        incomeCount: 0,
+        transferCount: 0,
+        totalExpense: 0,
+        totalIncome: 0,
+        totalTransfer: 0,
+        netFlow: 0,
+        uncountedCount: 0,
+      },
+    );
+    summary.netFlow = summary.totalIncome - summary.totalExpense;
+
+    const typeFiltered =
+      filterType && filterType !== "all"
+        ? scopedTransactions.filter((item) => item.type === filterType)
+        : scopedTransactions;
+
+    if (typeFiltered.length > 500) {
+      await yieldToEventLoop();
+    }
+
+    const sorted = [...typeFiltered].sort((a, b) => {
+      const da = dateMsMap.get(a) ?? (parseTransactionDate(a.date)?.getTime() || 0);
+      const db = dateMsMap.get(b) ?? (parseTransactionDate(b.date)?.getTime() || 0);
+
+      if (sortMode === "oldest") {
+        if (da !== db) return da - db;
+        return Number(a.id || 0) - Number(b.id || 0);
+      }
+      if (sortMode === "highest") {
+        const diff = Number(b.amount || 0) - Number(a.amount || 0);
+        if (diff !== 0) return diff;
+      }
+      if (sortMode === "lowest") {
+        const diff = Number(a.amount || 0) - Number(b.amount || 0);
+        if (diff !== 0) return diff;
+      }
+
+      if (db !== da) return db - da;
+      return Number(b.id || 0) - Number(a.id || 0);
+    });
+
+    lastQueryCache = {
+      revision: queryDataRevision,
+      key: cacheKey,
+      sorted,
+      totalCount: sorted.length,
+      summary,
+    };
+
+    const items = sorted.slice(safeOffset, safeOffset + safeLimit);
+
+    return {
+      items,
+      totalCount: sorted.length,
+      hasMore: safeOffset + items.length < sorted.length,
+      summary,
+    };
+  } catch (error) {
+    console.error("Error in queryTransactionsWithSummary:", error);
+    throw error;
   }
 }

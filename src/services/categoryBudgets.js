@@ -1,6 +1,5 @@
-import { Platform } from "react-native";
 import { executeSql } from '../database/db';
-import { getTransactions } from './transactions';
+import { getHomeExpenseTransactions } from './transactions';
 import { getCategories } from './categories';
 
 export async function getCategoryBudgets(month, year) {
@@ -46,46 +45,19 @@ export async function deleteCategoryBudget(id) {
 }
 
 export async function getCategoryBudgetSummary(month, year) {
-    const budgets = await getCategoryBudgets(month, year);
-    const categories = await getCategories(true);
+    const [budgets, categories, transactions] = await Promise.all([
+        getCategoryBudgets(month, year),
+        getCategories(true),
+        getHomeExpenseTransactions(new Date(Number(year), Number(month) - 1, 1)),
+    ]);
 
-    const monthStr = `${year}-${String(month).padStart(2, '0')}`;
     const spentByCategory = {};
-    
-    if (Platform.OS === 'web') {
-        const txRes = await executeSql(`SELECT * FROM transactions WHERE type = 'expense'`);
-        for (let i = 0; i < txRes.rows.length; i++) {
-            const tx = txRes.rows.item(i);
-            if (tx.transfer_group_id) continue;
-            if (tx.direction === 'transfer') continue;
-            if (tx.is_counted !== null && tx.is_counted !== undefined && Number(tx.is_counted) === 0) continue;
-            const txDateStr = String(tx.date || '').replace(' ', 'T');
-            if (!txDateStr.startsWith(monthStr)) continue;
-            
-            if (tx.category_id !== null && tx.category_id !== undefined) {
-                const catId = String(tx.category_id);
-                spentByCategory[catId] = (spentByCategory[catId] || 0) + (parseFloat(tx.amount) || 0);
-            }
-        }
-    } else {
-        // Optimize: Fetch exactly the aggregated spent amounts for this month directly from SQLite on mobile
-        const txRes = await executeSql(
-            `SELECT category_id, SUM(amount) as spent 
-             FROM transactions 
-             WHERE type = 'expense' 
-               AND transfer_group_id IS NULL 
-               AND (direction IS NULL OR direction != 'transfer')
-               AND (is_counted IS NULL OR is_counted != 0)
-               AND REPLACE(date, ' ', 'T') LIKE ?
-             GROUP BY category_id`,
-            [`${monthStr}%`]
-        );
 
-        for (let i = 0; i < txRes.rows.length; i++) {
-            const row = txRes.rows.item(i);
-            if (row.category_id !== null && row.category_id !== undefined) {
-                spentByCategory[String(row.category_id)] = parseFloat(row.spent) || 0;
-            }
+    for (const tx of transactions) {
+        if (tx.direction === 'transfer') continue;
+        if (tx.category_id !== null && tx.category_id !== undefined) {
+            const catId = String(tx.category_id);
+            spentByCategory[catId] = (spentByCategory[catId] || 0) + (parseFloat(tx.amount) || 0);
         }
     }
 

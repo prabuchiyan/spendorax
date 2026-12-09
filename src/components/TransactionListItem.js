@@ -1,17 +1,62 @@
 import React from 'react';
-import { View, Text, TouchableOpacity } from 'react-native';
+import {
+  View,
+  Text,
+  TouchableOpacity,
+  StyleSheet,
+  Platform,
+  useWindowDimensions,
+} from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { Colors } from '../components/Theme';
 import { useTheme } from '../context/ThemeContext';
 import {
   getTransactionType,
-  getAmountColor,
   getAmountPrefix,
   getTypeIcon,
 } from '../utils/transactionUtils';
 import CurrencyText from './CurrencyText';
 
-export default function TransactionListItem({
+function parseHexLuminance(hex) {
+  if (typeof hex !== 'string') return 0.5;
+  let clean = hex.replace('#', '').trim();
+  if (clean.length === 3) {
+    clean = clean
+      .split('')
+      .map((c) => c + c)
+      .join('');
+  }
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return 0.5;
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function getReadableColor(hex, isDarkMode, fallback) {
+  if (!hex || typeof hex !== 'string' || !hex.startsWith('#')) return fallback;
+  const lum = parseHexLuminance(hex);
+  if (isDarkMode && lum < 0.22) return '#94A3B8';
+  if (!isDarkMode && lum > 0.86) return '#475569';
+  return hex;
+}
+
+function getSoftTint(hex, isDarkMode, fallbackBg) {
+  if (!hex || typeof hex !== 'string' || !hex.startsWith('#')) return fallbackBg;
+  let clean = hex.replace('#', '').trim();
+  if (clean.length === 3) {
+    clean = clean
+      .split('')
+      .map((c) => c + c)
+      .join('');
+  }
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return fallbackBg;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return `rgba(${r}, ${g}, ${b}, ${isDarkMode ? 0.18 : 0.12})`;
+}
+
+function TransactionListItem({
   item,
   category,
   source,
@@ -21,407 +66,481 @@ export default function TransactionListItem({
   showDate,
   hideAmount,
   onPress,
+  onLongPress,
+  onPressItem,
+  onLongPressItem,
 }) {
-  const { theme } = useTheme();
+  const { isDarkMode, theme } = useTheme();
+  const { width } = useWindowDimensions();
+  const isCompact = width < 360;
+
   const type = getTransactionType(item);
-  let amountColor = getAmountColor(type);
+
+  const palette = isDarkMode
+    ? {
+      cardBg: theme?.cardBg || '#182234',
+      cardBorder: theme?.cardBorder || '#334155',
+      surfaceSubtle: '#1E293B',
+      textPrimary: theme?.textPrimary || '#F3F4F6',
+      textSecondary: theme?.textSecondary || '#9CA3AF',
+      textMuted: '#64748B',
+      income: '#34D399',
+      expense: '#F87171',
+      transfer: '#60A5FA',
+      transferBg: 'rgba(59, 130, 246, 0.16)',
+      uncountedBg: '#1E293B',
+      uncountedText: '#94A3B8',
+    }
+    : {
+      cardBg: theme?.cardBg || '#FFFFFF',
+      cardBorder: theme?.cardBorder || '#E2E8F0',
+      surfaceSubtle: '#F1F5F9',
+      textPrimary: theme?.textPrimary || '#0B1C30',
+      textSecondary: theme?.textSecondary || '#64748B',
+      textMuted: '#94A3B8',
+      income: '#059669',
+      expense: '#DC2626',
+      transfer: '#2563EB',
+      transferBg: '#EFF6FF',
+      uncountedBg: '#F1F5F9',
+      uncountedText: '#64748B',
+    };
+
+  let amountColor =
+    type === 'income'
+      ? palette.income
+      : type === 'transfer'
+        ? palette.transfer
+        : palette.expense;
   let prefix = getAmountPrefix(type);
 
   if (type === 'transfer' && currentSourceId) {
     if (String(item.source_id) === String(currentSourceId)) {
-      amountColor = '#E35D6A';
+      amountColor = palette.expense;
       prefix = '- ';
     } else if (String(item.toAccount) === String(currentSourceId)) {
-      amountColor = '#20A56A';
+      amountColor = palette.income;
       prefix = '+ ';
     }
   }
-  const transactionDate = new Date(item.date);
-  const timeText = transactionDate.toLocaleTimeString('en-IN', {
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  });
-  const dateText = transactionDate.toLocaleDateString('en-IN', {
-    day: '2-digit',
-    month: 'short',
-    year: 'numeric',
-  });
+
   const accentColor =
     type === 'income'
-      ? '#20A56A'
+      ? palette.income
       : type === 'transfer'
-      ? '#718096'
-      : '#E35D6A';
-  const iconColor = category?.color || accentColor;
+        ? amountColor
+        : palette.expense;
+
+  const rawIconColor =
+    type === 'transfer'
+      ? accentColor
+      : category?.color || accentColor;
+  const readableIconColor = getReadableColor(rawIconColor, isDarkMode, accentColor);
+  const iconBoxBg = getSoftTint(
+    rawIconColor,
+    isDarkMode,
+    isDarkMode ? palette.surfaceSubtle : '#EFF6FF',
+  );
+  const badgeBg = getSoftTint(rawIconColor, isDarkMode, palette.surfaceSubtle);
+
+  const transactionDate = new Date(item.date);
+  const isValidTxDate = !Number.isNaN(transactionDate.getTime());
+  const timeText = isValidTxDate
+    ? transactionDate.toLocaleTimeString('en-IN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    })
+    : '';
+  const dateText = isValidTxDate
+    ? transactionDate.toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    })
+    : '';
+
+  const isUncounted = item.is_counted === 0;
+  const fromName = source?.name || item.source_name || 'No account';
+  const toName = toSource?.name || item.to_source_name || 'No account';
+  const categoryName = category?.name || item.category_name || 'Uncategorized';
+
+  const cardRadius = isCompact ? 15 : 17;
+  const iconBoxSize = isCompact ? 42 : 46;
+  const iconBoxRadius = isCompact ? 13 : 14;
+  const rowPadH = isCompact ? 11 : 13;
+  const rowPadV = isCompact ? 10 : 12;
 
   return (
     <TouchableOpacity
-      activeOpacity={0.88}
-      onPress={onPress}
+      activeOpacity={0.84}
+      onPress={onPressItem ? () => onPressItem(item) : onPress}
+      onLongPress={onLongPressItem ? () => onLongPressItem(item) : onLongPress}
+      delayLongPress={260}
       style={{
-        marginBottom: isLast ? 12 : 8,
+        marginBottom: isLast ? 12 : 9,
       }}
     >
       <View
-        style={{
-          backgroundColor: theme.cardBg,
-          borderColor: theme.border,
-          borderWidth: theme.isDark ? 1 : 0,
-          borderRadius: 17,
-          overflow: 'hidden',
-
-          shadowColor: '#000',
-          shadowOffset: {
-            width: 0,
-            height: 3,
+        style={[
+          styles.card,
+          {
+            backgroundColor: palette.cardBg,
+            borderColor: palette.cardBorder,
+            borderLeftColor: isUncounted ? palette.textMuted : accentColor,
+            borderRadius: cardRadius,
+            paddingHorizontal: rowPadH,
+            paddingVertical: rowPadV,
+            minHeight: isCompact ? 72 : 78,
           },
-          shadowOpacity: 0.06,
-          shadowRadius: 8,
-          elevation: 2,
-        }}
+          !isDarkMode && styles.cardShadowLight,
+        ]}
       >
-        {/* LEFT ACCENT */}
-        <View
-          style={{
-            position: 'absolute',
-            left: 0,
-            top: 0,
-            bottom: 0,
-            width: 4,
-            backgroundColor: accentColor,
-          }}
-        />
-
-        <View
-          style={{
-            flexDirection: 'row',
-            alignItems: 'center',
-            minHeight: 82,
-            paddingLeft: 15,
-            paddingRight: 12,
-            paddingVertical: 12,
-          }}
-        >
-          {/* ================================================= */}
-          {/* CATEGORY ICON */}
-          {/* ================================================= */}
-
+        <View style={styles.row}>
+          {/* CATEGORY / TRANSFER ICON */}
           <View
-            style={{
-              width: 50,
-              height: 50,
-              borderRadius: 16,
-              backgroundColor: iconColor,
-              justifyContent: 'center',
-              alignItems: 'center',
-              marginRight: 12,
-
-              shadowColor: iconColor,
-              shadowOffset: {
-                width: 0,
-                height: 3,
+            style={[
+              styles.iconBox,
+              {
+                width: iconBoxSize,
+                height: iconBoxSize,
+                borderRadius: iconBoxRadius,
+                backgroundColor: iconBoxBg,
+                marginRight: isCompact ? 10 : 12,
               },
-              shadowOpacity: 0.22,
-              shadowRadius: 6,
-              elevation: 3,
-            }}
+            ]}
           >
             <MaterialCommunityIcons
-              name={category?.icon || getTypeIcon(type)}
-              size={23}
-              color="#FFFFFF"
+              name={
+                type === 'transfer'
+                  ? 'swap-horizontal'
+                  : category?.icon || getTypeIcon(type)
+              }
+              size={isCompact ? 20 : 22}
+              color={readableIconColor}
             />
           </View>
 
-          {/* ================================================= */}
           {/* MIDDLE DETAILS */}
-          {/* ================================================= */}
-
-          <View
-            style={{
-              flex: 1,
-              minWidth: 0,
-              justifyContent: 'center',
-              paddingRight: 8,
-            }}
-          >
-            {/* TRANSACTION NOTES */}
-
+          <View style={styles.middleCol}>
             <Text
               numberOfLines={2}
               ellipsizeMode="tail"
-              style={{
-                fontSize: 15,
-                lineHeight: 19,
-                fontWeight: '800',
-                color: theme.textPrimary,
-                letterSpacing: -0.15,
-              }}
+              style={[
+                styles.notesText,
+                {
+                  fontSize: isCompact ? 14 : 15,
+                  lineHeight: isCompact ? 18 : 20,
+                  color: isUncounted ? palette.textSecondary : palette.textPrimary,
+                },
+              ]}
             >
-              {item.notes || 'No notes'}
+              {item.notes || (type === 'transfer' ? 'Account Transfer' : categoryName)}
             </Text>
 
-            {/* CATEGORY + SOURCE */}
-
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                marginTop: 6,
-                minWidth: 0,
-              }}
-            >
+            {/* CATEGORY + ACCOUNT METADATA (wraps cleanly on narrow phones) */}
+            <View style={styles.metaWrap}>
               {type === 'transfer' ? (
-                 <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, minWidth: 0 }}>
-                   <View
-                      style={{
-                        flexShrink: 0,
-                        backgroundColor: theme.isDark ? '#1E293B' : '#F1F3F5',
-                        borderRadius: 6,
-                        paddingHorizontal: 7,
-                        paddingVertical: 4,
-                        borderWidth: 1,
-                        borderColor: theme.isDark ? '#334155' : '#E5E7EB',
-                        marginRight: 6,
-                      }}
+                <>
+                  <View
+                    style={[
+                      styles.transferBadge,
+                      { backgroundColor: palette.transferBg },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.transferBadgeText,
+                        { color: palette.transfer },
+                      ]}
                     >
-                      <Text
-                        numberOfLines={1}
-                        ellipsizeMode="tail"
-                        style={{
-                          color: theme.isDark ? '#94A3B8' : '#718096',
-                          fontSize: 11,
-                          lineHeight: 13,
-                          fontWeight: '900',
-                          letterSpacing: 0.25,
-                        }}
-                      >
-                        TRANSFER
-                      </Text>
-                   </View>
-                   
-                   <View style={{ flexDirection: 'row', alignItems: 'center', flexShrink: 1, minWidth: 0 }}>
-                      <Text
-                        numberOfLines={1}
-                        ellipsizeMode="tail"
-                        style={{
-                          flexShrink: 1,
-                          color: theme.textSecondary,
-                          fontSize: 11,
-                          lineHeight: 14,
-                          fontWeight: '600',
-                        }}
-                      >
-                        {source?.name || 'No source'}
-                      </Text>
-                      <MaterialCommunityIcons
-                        name="arrow-right"
-                        size={10}
-                        color="#9299A3"
-                        style={{ marginHorizontal: 4 }}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        ellipsizeMode="tail"
-                        style={{
-                          flexShrink: 1,
-                          color: theme.textSecondary,
-                          fontSize: 11,
-                          lineHeight: 14,
-                          fontWeight: '600',
-                        }}
-                      >
-                        {toSource?.name || 'No source'}
-                      </Text>
-                   </View>
-                 </View>
+                      Transfer
+                    </Text>
+                  </View>
+
+                  <View style={styles.transferRoute}>
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                      style={[styles.sourceText, { color: palette.textSecondary }]}
+                    >
+                      {fromName}
+                    </Text>
+                    <MaterialCommunityIcons
+                      name="arrow-right"
+                      size={11}
+                      color={palette.textMuted}
+                      style={{ marginHorizontal: 3, flexShrink: 0 }}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                      style={[styles.sourceText, { color: palette.textSecondary }]}
+                    >
+                      {toName}
+                    </Text>
+                  </View>
+                </>
               ) : (
                 <>
-                  {/* CATEGORY */}
-
                   <View
-                    style={{
-                      flexShrink: 1,
-                      maxWidth: '58%',
-                      backgroundColor: iconColor + '12',
-                      borderRadius: 6,
-                      paddingHorizontal: 7,
-                      paddingVertical: 4,
-                      borderWidth: 1,
-                      borderColor: iconColor + '18',
-                    }}
+                    style={[
+                      styles.categoryBadge,
+                      {
+                        backgroundColor: badgeBg,
+                      },
+                    ]}
                   >
                     <Text
                       numberOfLines={1}
                       ellipsizeMode="tail"
-                      style={{
-                        color: iconColor,
-                        fontSize: 11,
-                        lineHeight: 13,
-                        fontWeight: '800',
-                      }}
+                      style={[
+                        styles.categoryBadgeText,
+                        { color: readableIconColor },
+                      ]}
                     >
-                      {category?.name || 'Uncategorized'}
+                      {categoryName}
                     </Text>
                   </View>
 
-                  {/* DOT */}
-
-                  <View
-                    style={{
-                      width: 3,
-                      height: 3,
-                      borderRadius: 2,
-                      backgroundColor: '#C7CBD1',
-                      marginHorizontal: 6,
-                      flexShrink: 0,
-                    }}
-                  />
-
-                  {/* SOURCE */}
-
-                  <Text
-                    numberOfLines={1}
-                    ellipsizeMode="tail"
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      color: theme.textSecondary,
-                      fontSize: 11,
-                      lineHeight: 14,
-                      fontWeight: '600',
-                    }}
-                  >
-                    {source?.name || 'No source'}
-                  </Text>
+                  <View style={styles.sourceInline}>
+                    <View
+                      style={[
+                        styles.metaDot,
+                        { backgroundColor: palette.textMuted },
+                      ]}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                      style={[styles.sourceText, { color: palette.textSecondary }]}
+                    >
+                      {fromName}
+                    </Text>
+                  </View>
                 </>
               )}
             </View>
           </View>
 
-          {/* ================================================= */}
-          {/* RIGHT AMOUNT COLUMN */}
-          {/* ================================================= */}
-
+          {/* RIGHT AMOUNT & TIME COLUMN */}
           <View
-            style={{
-              width: 90,
-              flexShrink: 0,
-              alignItems: 'flex-end',
-              justifyContent: 'center',
-            }}
+            style={[
+              styles.amountCol,
+              {
+                minWidth: isCompact ? 64 : 72,
+                maxWidth: isCompact ? '40%' : '42%',
+              },
+            ]}
           >
-            {/* AMOUNT */}
             <Text
               numberOfLines={1}
               adjustsFontSizeToFit
-              minimumFontScale={0.75}
-              style={{
-                width: '100%',
-                textAlign: 'right',
-                fontSize: 15,
-                fontWeight: '900',
-                color: item.is_counted === 0 ? '#9CA3AF' : amountColor, // grey out if not counted
-                letterSpacing: -0.35,
-                textDecorationLine:
-                  item.is_counted === 0 ? 'line-through' : 'none', // strikethrough
-              }}
+              minimumFontScale={0.76}
+              style={[
+                styles.amountText,
+                {
+                  fontSize: isCompact ? 14.5 : 15.5,
+                  color: isUncounted ? palette.textMuted : amountColor,
+                  textDecorationLine: isUncounted ? 'line-through' : 'none',
+                },
+              ]}
             >
-              {prefix}
-              <CurrencyText amount={item.amount} />
+              {hideAmount ? (
+                '••••••'
+              ) : (
+                <>
+                  {prefix}
+                  <CurrencyText amount={item.amount} />
+                </>
+              )}
             </Text>
 
-            {/* NOT COUNTED BADGE */}
-            {item.is_counted === 0 && (
+            {isUncounted && (
               <View
-                style={{
-                  backgroundColor: theme.isDark ? '#1E293B' : '#F3F4F6',
-                  borderRadius: 4,
-                  paddingHorizontal: 6,
-                  paddingVertical: 2,
-                  marginTop: 3,
-                  alignSelf: 'flex-end',
-                }}
+                style={[
+                  styles.uncountedBadge,
+                  { backgroundColor: palette.uncountedBg },
+                ]}
               >
                 <Text
-                  style={{
-                    fontSize: 9,
-                    color: '#9CA3AF',
-                    fontWeight: '700',
-                    letterSpacing: 0.3,
-                  }}
+                  style={[
+                    styles.uncountedText,
+                    { color: palette.uncountedText },
+                  ]}
                 >
                   {item.type === 'expense' ? 'NOT SPEND' : 'NOT INCOME'}
                 </Text>
               </View>
             )}
 
-            {/* OPTIONAL DATE */}
-            {showDate && (
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'flex-end',
-                  marginTop: 5,
-                }}
-              >
+            {showDate && dateText ? (
+              <View style={styles.timeRow}>
                 <MaterialCommunityIcons
                   name="calendar-month-outline"
                   size={11}
-                  color="#A3A9B2"
+                  color={palette.textMuted}
                 />
-                <Text
-                  style={{
-                    color: '#9299A3',
-                    fontSize: 10,
-                    fontWeight: '700',
-                    marginLeft: 3,
-                  }}
-                >
+                <Text style={[styles.dateText, { color: palette.textSecondary }]}>
                   {dateText}
                 </Text>
               </View>
-            )}
+            ) : null}
 
-            {/* TIME / TRANSFER */}
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'flex-end',
-                marginTop: 6,
-                minHeight: 15,
-              }}
-            >
-              <View
-                style={{
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                }}
-              >
+            {timeText ? (
+              <View style={styles.timeRow}>
                 <MaterialCommunityIcons
                   name="clock-outline"
                   size={11}
-                  color="#A3A9B2"
+                  color={palette.textMuted}
                 />
-
-                <Text
-                  style={{
-                    color: '#A3A9B2',
-                    fontSize: 10,
-                    fontWeight: '600',
-                    marginLeft: 3,
-                  }}
-                >
+                <Text style={[styles.timeText, { color: palette.textMuted }]}>
                   {timeText}
                 </Text>
               </View>
-            </View>
+            ) : null}
           </View>
         </View>
       </View>
     </TouchableOpacity>
   );
 }
+
+const styles = StyleSheet.create({
+  card: {
+    borderWidth: 1,
+    borderLeftWidth: 4,
+    justifyContent: 'center',
+  },
+  cardShadowLight: {
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0F172A',
+        shadowOffset: { width: 0, height: 2 },
+        shadowOpacity: 0.05,
+        shadowRadius: 8,
+      },
+      android: {
+        elevation: 2,
+      },
+      default: {},
+    }),
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  iconBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
+  },
+  middleCol: {
+    flex: 1,
+    minWidth: 0,
+    justifyContent: 'center',
+    paddingRight: 8,
+  },
+  notesText: {
+    fontWeight: '700',
+    letterSpacing: -0.15,
+  },
+  metaWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    rowGap: 4,
+    columnGap: 6,
+    marginTop: 6,
+  },
+  categoryBadge: {
+    borderRadius: 7,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    maxWidth: '100%',
+  },
+  categoryBadgeText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
+  },
+  transferBadge: {
+    borderRadius: 7,
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    flexShrink: 0,
+  },
+  transferBadgeText: {
+    fontSize: 10.5,
+    lineHeight: 14,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+  },
+  transferRoute: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  sourceInline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  metaDot: {
+    width: 3,
+    height: 3,
+    borderRadius: 1.5,
+    marginRight: 5,
+    flexShrink: 0,
+  },
+  sourceText: {
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: '600',
+    flexShrink: 1,
+  },
+  amountCol: {
+    flexShrink: 0,
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+  },
+  amountText: {
+    textAlign: 'right',
+    fontWeight: '800',
+    letterSpacing: -0.25,
+    fontVariant: ['tabular-nums'],
+  },
+  uncountedBadge: {
+    borderRadius: 5,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    marginTop: 4,
+    alignSelf: 'flex-end',
+  },
+  uncountedText: {
+    fontSize: 9,
+    fontWeight: '800',
+    letterSpacing: 0.35,
+  },
+  timeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    marginTop: 4,
+  },
+  dateText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    marginLeft: 3,
+  },
+  timeText: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    marginLeft: 3,
+  },
+});
+
+export default React.memo(TransactionListItem);
