@@ -154,13 +154,15 @@ export default function ResponsiveBottomSheet({
         : computedMaxHeight;
 
   const sheetBody =
-    typeof children === 'function'
-      ? children({
-        maxHeight: computedMaxHeight,
-        viewportHeight: effectiveHeight,
-        viewportWidth: effectiveWidth,
-      })
-      : children;
+    !visible
+      ? null
+      : typeof children === 'function'
+        ? children({
+          maxHeight: computedMaxHeight,
+          viewportHeight: effectiveHeight,
+          viewportWidth: effectiveWidth,
+        })
+        : children;
 
   const innerContent = (
     <>

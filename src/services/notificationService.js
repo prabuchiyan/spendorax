@@ -379,7 +379,11 @@ export function processPendingNotification(navigationRef) {
 // ─────────────────────────────────────────
 // Sync individual bill notifications
 // ─────────────────────────────────────────
-export async function syncBillNotifications() {
+let _billSyncRunning = false;
+let _billSyncRerun = false;
+let _billSyncPromise = null;
+
+async function _runSyncBillNotifications() {
   if (Platform.OS === 'web') return;
 
   try {
@@ -408,13 +412,26 @@ export async function syncBillNotifications() {
     const configHour = billDueConfig && billDueConfig.hour != null ? Number(billDueConfig.hour) : 9;
     const configMinute = billDueConfig && billDueConfig.minute != null ? Number(billDueConfig.minute) : 0;
 
-    // 3. Fetch pending bills (including credit card statements)
-    const billsRes = await executeSql(
-      `SELECT * FROM bills WHERE is_paid = 0 AND deleted_at IS NULL AND is_recurring = 0 AND (status IS NULL OR status != 'paid')`
-    );
+    // 3. Fetch pending bills (including credit card statements) & preload statement bill IDs and source names in bulk
+    const [billsRes, stmtBillsRes, sourcesRes] = await Promise.all([
+      executeSql(`SELECT * FROM bills WHERE is_paid = 0 AND deleted_at IS NULL AND is_recurring = 0 AND (status IS NULL OR status != 'paid')`),
+      executeSql(`SELECT bill_id FROM credit_card_statements WHERE bill_id IS NOT NULL`),
+      executeSql(`SELECT id, name FROM sources`),
+    ]);
+
+    const ccBillIdSet = new Set();
+    for (let i = 0; i < stmtBillsRes.rows.length; i++) {
+      ccBillIdSet.add(Number(stmtBillsRes.rows.item(i).bill_id));
+    }
+    const sourceNameMap = new Map();
+    for (let i = 0; i < sourcesRes.rows.length; i++) {
+      const s = sourcesRes.rows.item(i);
+      sourceNameMap.set(Number(s.id), s.name);
+    }
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);
+    const nowMs = Date.now();
 
     for (let i = 0; i < billsRes.rows.length; i++) {
       const bill = billsRes.rows.item(i);
@@ -423,12 +440,8 @@ export async function syncBillNotifications() {
       const billDueDateStr = String(bill.due_date || '').slice(0, 10);
       const dueDate = new Date(`${billDueDateStr}T00:00:00`);
 
-      // Is it a credit card bill?
-      const stmtRes = await executeSql(`SELECT id FROM credit_card_statements WHERE bill_id = ?`, [bill.id]);
-      const isCreditCard = stmtRes.rows.length > 0;
-
+      const isCreditCard = ccBillIdSet.has(Number(bill.id));
       let reminderDays = isCreditCard ? 5 : (bill.reminder_days_before != null ? Number(bill.reminder_days_before) : 2);
-
       const daysToSchedule = Array.from(new Set([reminderDays, 0]));
 
       for (let d of daysToSchedule) {
@@ -437,17 +450,12 @@ export async function syncBillNotifications() {
         scheduleDate.setHours(configHour, configMinute, 0, 0);
 
         // Only schedule if the time is in the future
-        if (scheduleDate.getTime() > new Date().getTime()) {
+        if (scheduleDate.getTime() > nowMs) {
           const dayWord = d === 0 ? 'Today' : (d === 1 ? 'Tomorrow' : `in ${d} days`);
           const title = `🔔 Bill Due ${dayWord} • ${bill.name}`;
 
-          let accountName = '';
-          if (bill.source_id) {
-            try {
-              const sRes = await executeSql(`SELECT name FROM sources WHERE id = ?`, [bill.source_id]);
-              if (sRes.rows.length > 0) accountName = ` (${sRes.rows.item(0).name})`;
-            } catch (e) { }
-          }
+          const rawSourceName = bill.source_id ? sourceNameMap.get(Number(bill.source_id)) : '';
+          const accountName = rawSourceName ? ` (${rawSourceName})` : '';
 
           const formattedAmount = Number(bill.amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
           const dueDateFormatted = dueDate.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
@@ -484,10 +492,35 @@ export async function syncBillNotifications() {
   }
 }
 
+export async function syncBillNotifications() {
+  if (Platform.OS === 'web') return;
+  if (_billSyncRunning) {
+    _billSyncRerun = true;
+    return _billSyncPromise;
+  }
+  _billSyncRunning = true;
+  _billSyncPromise = (async () => {
+    try {
+      do {
+        _billSyncRerun = false;
+        await _runSyncBillNotifications();
+      } while (_billSyncRerun);
+    } finally {
+      _billSyncRunning = false;
+      _billSyncPromise = null;
+    }
+  })();
+  return _billSyncPromise;
+}
+
 // ─────────────────────────────────────────
 // Sync individual loan EMI notifications
 // ─────────────────────────────────────────
-export async function syncLoanEmiNotifications() {
+let _loanSyncRunning = false;
+let _loanSyncRerun = false;
+let _loanSyncPromise = null;
+
+async function _runSyncLoanEmiNotifications() {
   if (Platform.OS === 'web') return;
 
   try {
@@ -617,6 +650,27 @@ export async function syncLoanEmiNotifications() {
   } catch (err) {
     console.error('syncLoanEmiNotifications error', err);
   }
+}
+
+export async function syncLoanEmiNotifications() {
+  if (Platform.OS === 'web') return;
+  if (_loanSyncRunning) {
+    _loanSyncRerun = true;
+    return _loanSyncPromise;
+  }
+  _loanSyncRunning = true;
+  _loanSyncPromise = (async () => {
+    try {
+      do {
+        _loanSyncRerun = false;
+        await _runSyncLoanEmiNotifications();
+      } while (_loanSyncRerun);
+    } finally {
+      _loanSyncRunning = false;
+      _loanSyncPromise = null;
+    }
+  })();
+  return _loanSyncPromise;
 }
 
 export default {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { View, ScrollView, StyleSheet, Alert, Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system';
 import {
@@ -8,44 +8,67 @@ import {
   Title,
   Paragraph,
   Divider,
-  Portal,
-  Dialog,
-  ActivityIndicator,
-  List,
-  Surface,
-  ProgressBar,
   Switch,
-  TouchableRipple
+  TouchableRipple,
 } from 'react-native-paper';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { exportBackup, pickBackupFile, restoreBackup } from '../services/backup';
+import {
+  exportBackup,
+  pickBackupFile,
+  restoreBackup,
+  getLocalBackupSummary,
+} from '../services/backup';
 import { useTheme } from '../context/ThemeContext';
 import { Colors, Spacing } from '../components/Theme';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { getAutomaticBackupConfig, setAutomaticBackupConfig, getAutomaticBackupStatus } from '../services/automaticBackupService';
+import {
+  getAutomaticBackupConfig,
+  setAutomaticBackupConfig,
+  getAutomaticBackupStatus,
+} from '../services/automaticBackupService';
 import MuiDateTimePicker from '../components/MuiDateTimePicker';
+import BackupSelectorModal from '../components/BackupSelectorModal';
+import BackupProgressOverlay from '../components/BackupProgressOverlay';
+import { analyzeBackupContents, findNextPendingPeriod } from '../utils/backupSliceUtils';
 
 const LAST_BACKUP_KEY = 'mm_last_backup_time';
 
+const INITIAL_PROGRESS_STATE = {
+  visible: false,
+  operation: 'restore',
+  status: 'running',
+  selectionLabel: '',
+  percentage: 0,
+  message: '',
+  details: null,
+  result: null,
+  errorMessage: '',
+  hasMorePeriods: false,
+};
+
 export default function BackupScreen() {
   const { isDarkMode, theme } = useTheme();
-  const [loading, setLoading] = useState(false);
-  const [progressPercentage, setProgressPercentage] = useState(-1);
-  const [progressMessage, setProgressMessage] = useState('');
   const [lastBackupTime, setLastBackupTime] = useState(null);
+  const [dbSummary, setDbSummary] = useState({ totalTransactions: 0, months: {} });
   const [backupData, setBackupData] = useState(null);
-  const [showPreview, setShowPreview] = useState(false);
-  const [showConfirmRestore, setShowConfirmRestore] = useState(false);
-  const [restoreMode, setRestoreMode] = useState(null); // 'merge' or 'replace'
+  const [showSelector, setShowSelector] = useState(false);
+  const [progressState, setProgressState] = useState(INITIAL_PROGRESS_STATE);
 
   const [autoConfig, setAutoConfig] = useState({ enabled: false, backupTime: '23:00' });
   const [autoStatus, setAutoStatus] = useState(null);
   const [showTimePicker, setShowTimePicker] = useState(false);
 
+  const refreshLocalSummary = useCallback(async () => {
+    const summary = await getLocalBackupSummary();
+    setDbSummary(summary);
+    return summary;
+  }, []);
+
   useEffect(() => {
     loadLastBackupTime();
     loadAutoBackupSettings();
-  }, []);
+    refreshLocalSummary();
+  }, [refreshLocalSummary]);
 
   async function loadAutoBackupSettings() {
     const config = await getAutomaticBackupConfig();
@@ -57,27 +80,27 @@ export default function BackupScreen() {
   async function promptSelectFolder() {
     try {
       Alert.alert(
-        "Select Backup Folder",
+        'Select Backup Folder',
         "Please create or select a folder (e.g., 'SpendoraX') inside your Documents folder to store automatic backups.\n\nNote: Android prevents saving directly to the root 'Downloads' folder.",
         [
           {
-            text: "Cancel",
-            style: "cancel",
+            text: 'Cancel',
+            style: 'cancel',
             onPress: () => {
               if (!autoConfig.directoryUri) {
-                setAutoConfig(prev => ({ ...prev, enabled: false }));
+                setAutoConfig((prev) => ({ ...prev, enabled: false }));
               }
-            }
+            },
           },
           {
-            text: "Choose Folder",
+            text: 'Choose Folder',
             onPress: async () => {
               try {
                 const permissions = await FileSystem.StorageAccessFramework.requestDirectoryPermissionsAsync();
                 if (!permissions.granted) {
-                  Alert.alert("Permission Required", "You must select a folder to save automatic backups.");
+                  Alert.alert('Permission Required', 'You must select a folder to save automatic backups.');
                   if (!autoConfig.directoryUri) {
-                    setAutoConfig(prev => ({ ...prev, enabled: false }));
+                    setAutoConfig((prev) => ({ ...prev, enabled: false }));
                   }
                   return;
                 }
@@ -86,17 +109,17 @@ export default function BackupScreen() {
                 await setAutomaticBackupConfig(newConfig);
                 await loadAutoBackupSettings();
               } catch (err) {
-                Alert.alert("Error", "Could not request folder permissions.");
+                Alert.alert('Error', 'Could not request folder permissions.');
                 if (!autoConfig.directoryUri) {
-                  setAutoConfig(prev => ({ ...prev, enabled: false }));
+                  setAutoConfig((prev) => ({ ...prev, enabled: false }));
                 }
               }
-            }
-          }
+            },
+          },
         ]
       );
     } catch (e) {
-      Alert.alert("Error", "Could not request folder permissions.");
+      Alert.alert('Error', 'Could not request folder permissions.');
       console.error(e);
     }
   }
@@ -138,7 +161,6 @@ export default function BackupScreen() {
         return;
       }
 
-      // Not configured or permission lost: prompt to select/create folder
       await promptSelectFolder();
     } else {
       const newConfig = { ...autoConfig, enabled: newValue };
@@ -172,237 +194,183 @@ export default function BackupScreen() {
     try {
       const time = await AsyncStorage.getItem(LAST_BACKUP_KEY);
       if (time) setLastBackupTime(time);
-    } catch (e) { }
+    } catch (e) {}
   }
 
   async function handleExport() {
-    setLoading(true);
-    setProgressMessage('Generating backup...');
+    setProgressState({
+      visible: true,
+      operation: 'export',
+      status: 'running',
+      selectionLabel: `Full Backup (${dbSummary.totalTransactions.toLocaleString()} tx)`,
+      percentage: 2,
+      message: 'Starting backup...',
+      details: { stepIndex: 1, totalSteps: 4 },
+      result: null,
+      errorMessage: '',
+      hasMorePeriods: false,
+    });
+
     try {
-      const result = await exportBackup();
+      const result = await exportBackup((percentage, message, details) => {
+        setProgressState((prev) => ({
+          ...prev,
+          percentage,
+          message,
+          details,
+        }));
+      });
       if (result.success) {
         setLastBackupTime(result.timestamp);
         await AsyncStorage.setItem(LAST_BACKUP_KEY, result.timestamp);
-        Alert.alert('Success', 'Backup exported successfully');
+        setProgressState((prev) => ({
+          ...prev,
+          status: 'completed',
+          percentage: 100,
+          message: 'Backup exported successfully!',
+          result,
+        }));
       }
     } catch (error) {
-      Alert.alert('Error', 'Failed to export backup: ' + error.message);
-    } finally {
-      setLoading(false);
-      setProgressMessage('');
+      setProgressState((prev) => ({
+        ...prev,
+        status: 'error',
+        errorMessage: error?.message || 'Failed to export backup',
+      }));
     }
   }
 
   async function handlePickFile() {
     try {
-      const data = await pickBackupFile();
+      const [data, summary] = await Promise.all([pickBackupFile(), refreshLocalSummary()]);
       if (data) {
+        setDbSummary(summary);
         setBackupData(data);
-        setShowPreview(true);
+        setShowSelector(true);
       }
     } catch (error) {
       Alert.alert('Error', 'Failed to read backup file: ' + error.message);
     }
   }
 
-  async function handleRestore() {
-    setShowConfirmRestore(false);
-    setShowPreview(false);
+  function handleRequestRestore(request) {
+    if (!request) return;
+    executeRestore(request);
+  }
 
-    // Show loader first
-    setLoading(true);
-    setProgressPercentage(0);
-    setProgressMessage('Initializing restore...');
+  async function executeRestore(request) {
+    if (!backupData || !request) return;
+    setShowSelector(false);
 
-    // Force React to render the loading dialog BEFORE starting restore
-    await new Promise(resolve => requestAnimationFrame(resolve));
-    await new Promise(resolve => setTimeout(resolve, 50));
+    if (Platform.OS === 'ios') {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    }
+
+    setProgressState({
+      visible: true,
+      operation: 'restore',
+      status: 'running',
+      selectionLabel: request.selectionLabel || 'Backup Restore',
+      percentage: 0,
+      message: 'Preparing restore...',
+      details: {
+        phase: 'preparing',
+        stepIndex: 1,
+        totalSteps: 4,
+        processedItems: 0,
+        totalItems: request.summary?.totalCount || 0,
+        counts: { restored: 0, skipped: 0 },
+      },
+      result: null,
+      errorMessage: '',
+      hasMorePeriods: false,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
 
     try {
-      await restoreBackup(
+      const result = await restoreBackup(
         backupData,
-        restoreMode,
-        (percentage, message) => {
-          // Schedule UI update on next frame
-          requestAnimationFrame(() => {
-            setProgressPercentage(percentage);
-            setProgressMessage(message);
-          });
+        { mode: request.mode, selection: request.selection },
+        (percentage, message, details) => {
+          setProgressState((prev) => ({
+            ...prev,
+            percentage,
+            message,
+            details,
+          }));
         }
       );
 
-      requestAnimationFrame(() => {
-        setProgressPercentage(100);
-        setProgressMessage('Restore completed successfully!');
-      });
-
-      await new Promise(resolve => setTimeout(resolve, 500));
-
-      setLoading(false);
-
-      Alert.alert(
-        'Success',
-        `Data ${restoreMode === 'replace'
-          ? 'replaced'
-          : 'merged'
-        } successfully`
-      );
-
-      setBackupData(null);
+      const updatedSummary = await refreshLocalSummary();
       await loadAutoBackupSettings();
-    } catch (error) {
-      setLoading(false);
+      const updatedAnalysis = analyzeBackupContents(backupData, updatedSummary);
+      const hasMore = Boolean(findNextPendingPeriod(updatedAnalysis, 'month'));
 
-      Alert.alert(
-        'Error',
-        'Restore failed: ' + error.message
-      );
-    } finally {
-      setProgressPercentage(-1);
-      setProgressMessage('');
+      setProgressState((prev) => ({
+        ...prev,
+        status: 'completed',
+        percentage: 100,
+        message: 'Restore completed successfully!',
+        result,
+        hasMorePeriods: hasMore,
+      }));
+    } catch (error) {
+      setProgressState((prev) => ({
+        ...prev,
+        status: 'error',
+        errorMessage: error?.message || 'Restore failed',
+      }));
     }
   }
 
-  const renderStats = (data) => {
-    if (!data || !data.data) return null;
-    const {
-      transactions = [],
-      categories = [],
-      sources = [],
-      budgets = [],
-      category_budgets = [],
-      categoryBudgets = [],
-      bills = [],
-      bill_deleted_occurrences = [],
-      loans = [],
-      loan_payments = [],
-      credit_cards = [],
-      credit_card_statements = [],
-      credit_card_payments = [],
-      smart_notepads = []
-    } = data.data;
+  function handleProgressDone() {
+    const wasRestore = progressState.operation === 'restore';
+    setProgressState(INITIAL_PROGRESS_STATE);
+    if (wasRestore) {
+      setBackupData(null);
+    }
+  }
 
-    const notepadsCount = (smart_notepads && smart_notepads.length) || 0;
-    const catBudgetsCount = category_budgets.length || categoryBudgets.length;
-    const dividerColor = theme.border || (isDarkMode ? '#333' : '#e0e0e0');
-    const countStyle = { color: theme.textSecondary, alignSelf: 'center', fontWeight: '600' };
-
-    return (
-      <View style={[styles.statsContainer, { backgroundColor: isDarkMode ? (theme.surfaceVariant || '#1E232A') : '#f8f8f8' }]}>
-        <List.Item
-          title="Transactions"
-          titleStyle={{ color: theme.textPrimary }}
-          right={() => <Text style={countStyle}>{transactions.length}</Text>}
-        />
-        <Divider style={{ backgroundColor: dividerColor }} />
-        <List.Item
-          title="Categories"
-          titleStyle={{ color: theme.textPrimary }}
-          right={() => <Text style={countStyle}>{categories.length}</Text>}
-        />
-        <Divider style={{ backgroundColor: dividerColor }} />
-        <List.Item
-          title="Sources"
-          titleStyle={{ color: theme.textPrimary }}
-          right={() => <Text style={countStyle}>{sources.length}</Text>}
-        />
-        <Divider style={{ backgroundColor: dividerColor }} />
-        <List.Item
-          title="Budgets"
-          titleStyle={{ color: theme.textPrimary }}
-          right={() => <Text style={countStyle}>{budgets.length}</Text>}
-        />
-        {catBudgetsCount > 0 && (
-          <>
-            <Divider style={{ backgroundColor: dividerColor }} />
-            <List.Item
-              title="Category Budgets"
-              titleStyle={{ color: theme.textPrimary }}
-              right={() => <Text style={countStyle}>{catBudgetsCount}</Text>}
-            />
-          </>
-        )}
-        <Divider style={{ backgroundColor: dividerColor }} />
-        <List.Item
-          title="Bills"
-          titleStyle={{ color: theme.textPrimary }}
-          right={() => <Text style={countStyle}>{bills.length}</Text>}
-        />
-        {bill_deleted_occurrences.length > 0 && (
-          <>
-            <Divider style={{ backgroundColor: dividerColor }} />
-            <List.Item
-              title="Bill Deleted Occurrences"
-              titleStyle={{ color: theme.textPrimary }}
-              right={() => <Text style={countStyle}>{bill_deleted_occurrences.length}</Text>}
-            />
-          </>
-        )}
-        <Divider style={{ backgroundColor: dividerColor }} />
-        <List.Item
-          title="Loans"
-          titleStyle={{ color: theme.textPrimary }}
-          right={() => <Text style={countStyle}>{loans.length}</Text>}
-        />
-        <Divider style={{ backgroundColor: dividerColor }} />
-        <List.Item
-          title="Loan payments"
-          titleStyle={{ color: theme.textPrimary }}
-          right={() => <Text style={countStyle}>{loan_payments.length}</Text>}
-        />
-        {credit_cards.length > 0 && (
-          <>
-            <Divider style={{ backgroundColor: dividerColor }} />
-            <List.Item
-              title="Credit Cards"
-              titleStyle={{ color: theme.textPrimary }}
-              right={() => <Text style={countStyle}>{credit_cards.length}</Text>}
-            />
-          </>
-        )}
-        {credit_card_statements.length > 0 && (
-          <>
-            <Divider style={{ backgroundColor: dividerColor }} />
-            <List.Item
-              title="Credit Card Statements"
-              titleStyle={{ color: theme.textPrimary }}
-              right={() => <Text style={countStyle}>{credit_card_statements.length}</Text>}
-            />
-          </>
-        )}
-        {credit_card_payments.length > 0 && (
-          <>
-            <Divider style={{ backgroundColor: dividerColor }} />
-            <List.Item
-              title="Credit Card Payments"
-              titleStyle={{ color: theme.textPrimary }}
-              right={() => <Text style={countStyle}>{credit_card_payments.length}</Text>}
-            />
-          </>
-        )}
-        {notepadsCount > 0 && (
-          <>
-            <Divider style={{ backgroundColor: dividerColor }} />
-            <List.Item
-              title="Smart Notepads"
-              titleStyle={{ color: theme.textPrimary }}
-              right={() => <Text style={countStyle}>{notepadsCount}</Text>}
-            />
-          </>
-        )}
-      </View>
-    );
-  };
+  function handleRestoreAnotherPeriod() {
+    setProgressState(INITIAL_PROGRESS_STATE);
+    setShowSelector(true);
+  }
 
   const cardDynamicStyle = {
     backgroundColor: theme.cardBg,
     borderColor: theme.border,
-    borderWidth: isDarkMode ? 1 : 0
+    borderWidth: isDarkMode ? 1 : 0,
   };
+
+  const monthCountInDb = Object.keys(dbSummary.months || {}).length;
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.bg }}>
       <ScrollView contentContainerStyle={{ padding: Spacing.xs }}>
+        {/* Local DB Status Strip */}
+        <View
+          style={[
+            styles.dbStatusStrip,
+            {
+              backgroundColor: isDarkMode ? '#141C2B' : '#EFF4FF',
+              borderColor: isDarkMode ? theme.border : '#D5E2FF',
+            },
+          ]}
+        >
+          <MaterialCommunityIcons name="database-outline" size={20} color={Colors.primary} />
+          <View style={{ flex: 1, marginLeft: 10 }}>
+            <Text style={[styles.dbStatusTitle, { color: theme.textPrimary }]}>
+              {dbSummary.totalTransactions.toLocaleString()} Transactions Stored
+            </Text>
+            <Text style={[styles.dbStatusSub, { color: theme.textSecondary }]}>
+              {monthCountInDb > 0
+                ? `Spanning ${monthCountInDb} ${monthCountInDb === 1 ? 'month' : 'months'} on this device`
+                : 'No transactions on this device yet'}
+            </Text>
+          </View>
+        </View>
+
         <Card style={[styles.card, cardDynamicStyle]}>
           <Card.Content>
             <Title style={[styles.cardTitle, { color: theme.textPrimary }]}>
@@ -430,10 +398,10 @@ export default function BackupScreen() {
         <Card style={[styles.card, cardDynamicStyle]}>
           <Card.Content>
             <Title style={[styles.cardTitle, { color: theme.textPrimary }]}>
-              <MaterialCommunityIcons name="cloud-download" size={24} color={Colors.accent} /> Import Data
+              <MaterialCommunityIcons name="cloud-download" size={24} color={Colors.accent} /> Restore Data
             </Title>
             <Paragraph style={[styles.description, { color: theme.textSecondary }]}>
-              Restore your data from a previously saved backup file.
+              Restore all data at once or restore step-by-step by Year, Month, or individual Modules (Smart Notepads, Loans, Bills, and more).
             </Paragraph>
             <Button
               mode="outlined"
@@ -454,7 +422,7 @@ export default function BackupScreen() {
             </Title>
             <Paragraph style={[styles.description, { color: theme.textSecondary }]}>
               {Platform.OS === 'android'
-                ? "Automatically back up your data daily to your selected folder."
+                ? 'Automatically back up your data daily to your selected folder.'
                 : "Automatically back up your data daily to your device's Documents folder."}
             </Paragraph>
 
@@ -525,79 +493,55 @@ export default function BackupScreen() {
         hideDate={true}
       />
 
-      {/* Preview Dialog */}
-      <Portal>
-        <Dialog visible={showPreview} onDismiss={() => setShowPreview(false)} style={[styles.dialog, { backgroundColor: theme.cardBg }]}>
-          <Dialog.Title style={{ color: theme.textPrimary }}>Backup Content Preview</Dialog.Title>
-          <Dialog.Content>
-            <Paragraph style={{ color: theme.textSecondary }}>Backup Date: {backupData ? new Date(backupData.timestamp).toLocaleString() : ''}</Paragraph>
-            <Divider style={{ marginVertical: 8, backgroundColor: theme.border }} />
-            <ScrollView style={{ maxHeight: 260 }} showsVerticalScrollIndicator={true}>
-              {renderStats(backupData)}
-            </ScrollView>
-            <Divider style={{ marginVertical: 8, backgroundColor: theme.border }} />
-            <Text style={[styles.warning, { color: theme.textPrimary }]}>Choose restore mode:</Text>
-          </Dialog.Content>
-          <Dialog.Actions style={styles.dialogActions}>
-            <Button
-              onPress={() => { setRestoreMode('merge'); setShowConfirmRestore(true); }}
-              textColor={Colors.primary}
-            >
-              Merge (Append)
-            </Button>
-            <Button
-              onPress={() => { setRestoreMode('replace'); setShowConfirmRestore(true); }}
-              textColor="#E46A6A"
-            >
-              Replace (Clear All)
-            </Button>
-          </Dialog.Actions>
-        </Dialog>
+      {/* Interactive Year / Month / Module Restore Selector */}
+      <BackupSelectorModal
+        visible={showSelector}
+        backupData={backupData}
+        dbSummary={dbSummary}
+        onClose={() => {
+          setShowSelector(false);
+          setBackupData(null);
+        }}
+        onConfirmRestore={handleRequestRestore}
+      />
 
-        {/* Final Confirmation Dialog */}
-        <Dialog visible={showConfirmRestore} onDismiss={() => setShowConfirmRestore(false)} style={{ backgroundColor: theme.cardBg, borderRadius: 16 }}>
-          <Dialog.Title style={{ color: theme.textPrimary }}>Confirm Restore</Dialog.Title>
-          <Dialog.Content>
-            <Paragraph style={{ color: theme.textSecondary }}>
-              {restoreMode === 'replace'
-                ? 'WARNING: This will CLEAR ALL your current data and replace it with the backup content. This action CANNOT be undone.'
-                : 'This will add all records from the backup to your current data. Duplicates will be skipped.'}
-            </Paragraph>
-          </Dialog.Content>
-          <Dialog.Actions>
-            <Button onPress={() => setShowConfirmRestore(false)}>Cancel</Button>
-            <Button onPress={handleRestore} textColor={restoreMode === 'replace' ? "#E46A6A" : Colors.primary}>
-              Proceed
-            </Button>
-          </Dialog.Actions>
-        </Dialog>
-      </Portal>
-
-      {loading && (
-        <Surface style={[styles.loadingOverlay, { backgroundColor: isDarkMode ? 'rgba(0, 0, 0, 0.85)' : 'rgba(255, 255, 255, 0.85)' }]} elevation={4}>
-          <ActivityIndicator size="large" color={Colors.primary} style={{ marginBottom: 15 }} />
-          <Text style={{ fontSize: 16, fontWeight: '700', marginBottom: 10, color: Colors.primary }}>
-            {progressMessage || 'Processing Backup...'}
-          </Text>
-          {progressPercentage >= 0 && (
-            <View style={{ width: '80%', alignItems: 'center' }}>
-              <ProgressBar
-                progress={progressPercentage / 100}
-                color={Colors.primary}
-                style={{ height: 8, borderRadius: 4, width: '100%' }}
-              />
-              <Text style={{ marginTop: 5, fontSize: 12, color: Colors.muted }}>
-                {progressPercentage}%
-              </Text>
-            </View>
-          )}
-        </Surface>
-      )}
+      {/* Rich Animated Progress Overlay for Export & Restore */}
+      <BackupProgressOverlay
+        visible={progressState.visible}
+        operation={progressState.operation}
+        status={progressState.status}
+        selectionLabel={progressState.selectionLabel}
+        percentage={progressState.percentage}
+        message={progressState.message}
+        details={progressState.details}
+        result={progressState.result}
+        errorMessage={progressState.errorMessage}
+        hasMorePeriods={progressState.hasMorePeriods}
+        onRestoreAnother={handleRestoreAnotherPeriod}
+        onDone={handleProgressDone}
+      />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
+  dbStatusStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: 12,
+    borderWidth: 1,
+    marginBottom: Spacing.xs,
+  },
+  dbStatusTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  dbStatusSub: {
+    fontSize: 12,
+    marginTop: 1,
+  },
   card: {
     marginBottom: Spacing.xs,
     elevation: 2,
@@ -622,13 +566,6 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginTop: 8,
   },
-  dialog: {
-    borderRadius: 16,
-  },
-  dialogActions: {
-    flexDirection: 'column',
-    alignItems: 'stretch',
-  },
   rowItem: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -644,19 +581,4 @@ const styles = StyleSheet.create({
     color: Colors.primary,
     marginRight: 8,
   },
-  statsContainer: {
-    borderRadius: 8,
-    overflow: 'hidden',
-  },
-  warning: {
-    marginTop: 12,
-    fontWeight: '700',
-    textAlign: 'center',
-  },
-  loadingOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    justifyContent: 'center',
-    alignItems: 'center',
-    zIndex: 1000,
-  }
 });

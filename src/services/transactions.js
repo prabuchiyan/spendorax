@@ -13,15 +13,16 @@ async function refreshCreditCardBySource(sourceId) {
     } = require("./creditCards");
     const card = await getCreditCardBySourceId(sourceId);
     if (card) {
-      await refreshCreditCardTotals(card.id);
-      await syncCreditCardBillAmount(card.id);
+      const updatedCard = await refreshCreditCardTotals(card.id);
+      await syncCreditCardBillAmount(card.id, updatedCard || card);
     }
   } catch (e) {
     console.warn("Credit card refresh failed", e);
   }
 }
 
-export async function createTransaction(tx) {
+export async function createTransaction(tx, options = {}) {
+  const { skipEvent = false, skipCreditCardRefresh = false } = options || {};
   const {
     type,
     amount,
@@ -71,10 +72,15 @@ export async function createTransaction(tx) {
     ],
   );
 
-  try {
-    events.emit("transactionsChanged", { action: "create", id: res.insertId });
-  } catch (e) { }
-  await refreshCreditCardBySource(source_id || null);
+  invalidateTransactionsQueryCache();
+  if (!skipEvent) {
+    try {
+      events.emit("transactionsChanged", { action: "create", id: res.insertId });
+    } catch (e) { }
+  }
+  if (!skipCreditCardRefresh) {
+    await refreshCreditCardBySource(source_id || null);
+  }
   return res.insertId;
 }
 
@@ -492,7 +498,8 @@ export async function getSourceTransactionBalance(sourceId) {
   }
 }
 
-export async function deleteTransaction(id) {
+export async function deleteTransaction(id, options = {}) {
+  const { skipCreditCardRefresh = false } = options || {};
   // Query existing transaction before delete so we can refresh credit card totals.
   const txRes = await executeSql(
     `SELECT source_id, transfer_group_id, loan_id FROM transactions WHERE id = ? LIMIT 1`,
@@ -502,18 +509,23 @@ export async function deleteTransaction(id) {
   const groupId = existingTx?.transfer_group_id;
 
   let txIdsToDelete = [id];
+  const affectedSourceIds = new Set();
+  if (existingTx?.source_id) affectedSourceIds.add(existingTx.source_id);
 
   if (groupId) {
     const groupRes = await executeSql(
-      `SELECT id FROM transactions WHERE transfer_group_id = ?`,
+      `SELECT id, source_id FROM transactions WHERE transfer_group_id = ?`,
       [groupId],
     );
     txIdsToDelete = [];
     for (let i = 0; i < groupRes.rows.length; i++) {
-      txIdsToDelete.push(groupRes.rows.item(i).id);
+      const row = groupRes.rows.item(i);
+      txIdsToDelete.push(row.id);
+      if (row.source_id) affectedSourceIds.add(row.source_id);
     }
   }
 
+  let anyLinkedBillsRemoved = false;
   for (const txId of txIdsToDelete) {
     // Find every bill linked to this transaction
     const result = await executeSql(
@@ -530,6 +542,7 @@ export async function deleteTransaction(id) {
 
     // Remove bill links FIRST
     for (const row of linkedBills) {
+      anyLinkedBillsRemoved = true;
       await removeTransactionFromBill(row.bill_id, txId);
     }
 
@@ -539,20 +552,28 @@ export async function deleteTransaction(id) {
        WHERE id = ?`,
       [txId],
     );
+  }
 
+  invalidateTransactionsQueryCache();
+  try {
+    events.emit("transactionsChanged", {
+      action: "delete",
+      id: txIdsToDelete[txIdsToDelete.length - 1] ?? id,
+      deletedIds: txIdsToDelete,
+    });
+  } catch (e) { }
+
+  if (anyLinkedBillsRemoved) {
     try {
-      events.emit("transactionsChanged", {
-        action: "delete",
-        id: txId,
-      });
+      events.emit("billsChanged");
     } catch (e) { }
   }
 
-  try {
-    events.emit("billsChanged");
-  } catch (e) { }
-
-  await refreshCreditCardBySource(existingTx?.source_id || null);
+  if (!skipCreditCardRefresh) {
+    for (const sid of affectedSourceIds) {
+      await refreshCreditCardBySource(sid);
+    }
+  }
 
   if (existingTx?.loan_id) {
     try {
@@ -564,7 +585,12 @@ export async function deleteTransaction(id) {
   }
 }
 
-export async function updateTransaction(id, fields) {
+export async function updateTransaction(id, fields, options = {}) {
+  const {
+    skipEvent = false,
+    skipCreditCardRefresh = false,
+    skipLoanRecalc = false,
+  } = options || {};
   const txRes = await executeSql(
     `SELECT source_id, loan_id FROM transactions WHERE id = ? LIMIT 1`,
     [id],
@@ -581,30 +607,38 @@ export async function updateTransaction(id, fields) {
   vals.push(id);
   const sql = `UPDATE transactions SET ${sets.join(", ")} WHERE id = ?`;
   await executeSql(sql, vals);
-  try {
-    events.emit("transactionsChanged", { action: "update", id, fields });
-  } catch (e) { }
+  invalidateTransactionsQueryCache();
 
-  await refreshCreditCardBySource(existingTx?.source_id || null);
-  if (
-    fields.source_id !== undefined &&
-    fields.source_id !== existingTx?.source_id
-  ) {
-    await refreshCreditCardBySource(fields.source_id);
+  if (!skipEvent) {
+    try {
+      events.emit("transactionsChanged", { action: "update", id, fields });
+    } catch (e) { }
   }
 
-  const loansToRecalculate = new Set();
-  if (existingTx?.loan_id) loansToRecalculate.add(existingTx.loan_id);
-  if (fields.loan_id) loansToRecalculate.add(fields.loan_id);
+  if (!skipCreditCardRefresh) {
+    await refreshCreditCardBySource(existingTx?.source_id || null);
+    if (
+      fields.source_id !== undefined &&
+      fields.source_id !== existingTx?.source_id
+    ) {
+      await refreshCreditCardBySource(fields.source_id);
+    }
+  }
 
-  if (loansToRecalculate.size > 0) {
-    try {
-      const { recalculateLoanFromLinkedTransactions } = require("./loans");
-      for (const lId of loansToRecalculate) {
-        await recalculateLoanFromLinkedTransactions(lId);
+  if (!skipLoanRecalc) {
+    const loansToRecalculate = new Set();
+    if (existingTx?.loan_id) loansToRecalculate.add(existingTx.loan_id);
+    if (fields.loan_id) loansToRecalculate.add(fields.loan_id);
+
+    if (loansToRecalculate.size > 0) {
+      try {
+        const { recalculateLoanFromLinkedTransactions } = require("./loans");
+        for (const lId of loansToRecalculate) {
+          await recalculateLoanFromLinkedTransactions(lId);
+        }
+      } catch (e) {
+        console.warn("Failed to recalculate loan after transaction update", e);
       }
-    } catch (e) {
-      console.warn("Failed to recalculate loan after transaction update", e);
     }
   }
 }
@@ -615,34 +649,58 @@ export async function createTransfer({
   amount,
   note,
   date,
-}) {
+}, options = {}) {
+  const { skipEvent = false, skipCreditCardRefresh = false } = options || {};
   const groupId = Date.now().toString();
 
   // Debit Transaction
-  const debitTransactionId = await createTransaction({
-    type: "expense",
-    amount,
-    category_id: null,
-    source_id: fromAccount,
-    date,
-    notes: note || "Transfer",
-    bill_id: null,
-    transfer_group_id: groupId,
-    direction: "debit",
-  });
+  const debitTransactionId = await createTransaction(
+    {
+      type: "expense",
+      amount,
+      category_id: null,
+      source_id: fromAccount,
+      date,
+      notes: note || "Transfer",
+      bill_id: null,
+      transfer_group_id: groupId,
+      direction: "debit",
+    },
+    { skipEvent: true, skipCreditCardRefresh: true },
+  );
 
   // Credit Transaction
-  const creditTransactionId = await createTransaction({
-    type: "income",
-    amount,
-    category_id: null,
-    source_id: toAccount,
-    date,
-    notes: note || "Transfer",
-    bill_id: null,
-    transfer_group_id: groupId,
-    direction: "credit",
-  });
+  const creditTransactionId = await createTransaction(
+    {
+      type: "income",
+      amount,
+      category_id: null,
+      source_id: toAccount,
+      date,
+      notes: note || "Transfer",
+      bill_id: null,
+      transfer_group_id: groupId,
+      direction: "credit",
+    },
+    { skipEvent: true, skipCreditCardRefresh: true },
+  );
+
+  if (!skipEvent) {
+    try {
+      events.emit("transactionsChanged", {
+        action: "create",
+        id: debitTransactionId,
+        transferGroupId: groupId,
+      });
+    } catch (e) { }
+  }
+
+  if (!skipCreditCardRefresh) {
+    const uniqueSources = new Set([fromAccount, toAccount].filter(Boolean));
+    for (const sid of uniqueSources) {
+      await refreshCreditCardBySource(sid);
+    }
+  }
 
   return {
     groupId,
@@ -658,46 +716,84 @@ export async function updateTransfer({
   amount,
   note,
   date,
-}) {
+}, options = {}) {
+  const { skipEvent = false, skipCreditCardRefresh = false } = options || {};
   const res = await executeSql(
-    `SELECT id, direction, type FROM transactions WHERE transfer_group_id = ?`,
+    `SELECT id, direction, type, source_id FROM transactions WHERE transfer_group_id = ?`,
     [groupId],
   );
 
   let debitId, creditId;
+  const affectedSources = new Set([fromAccount, toAccount].filter(Boolean));
   for (let i = 0; i < res.rows.length; i++) {
     const row = res.rows.item(i);
+    if (row.source_id) affectedSources.add(row.source_id);
     if (row.direction === "debit" || row.type === "expense") debitId = row.id;
     else if (row.direction === "credit" || row.type === "income")
       creditId = row.id;
   }
 
   if (debitId) {
-    await updateTransaction(debitId, {
-      source_id: fromAccount,
-      amount,
-      notes: note || "Transfer",
-      date,
-    });
+    await updateTransaction(
+      debitId,
+      {
+        source_id: fromAccount,
+        amount,
+        notes: note || "Transfer",
+        date,
+      },
+      { skipEvent: true, skipCreditCardRefresh: true },
+    );
   }
 
   if (creditId) {
-    await updateTransaction(creditId, {
-      source_id: toAccount,
-      amount,
-      notes: note || "Transfer",
-      date,
-    });
+    await updateTransaction(
+      creditId,
+      {
+        source_id: toAccount,
+        amount,
+        notes: note || "Transfer",
+        date,
+      },
+      { skipEvent: true, skipCreditCardRefresh: true },
+    );
+  }
+
+  if (!skipEvent) {
+    try {
+      events.emit("transactionsChanged", {
+        action: "update",
+        id: debitId || creditId,
+        transferGroupId: groupId,
+      });
+    } catch (e) { }
+  }
+
+  if (!skipCreditCardRefresh) {
+    for (const sid of affectedSources) {
+      await refreshCreditCardBySource(sid);
+    }
   }
 }
 
+function parseTimestampMs(dateVal) {
+  if (!dateVal) return 0;
+  const ms = Date.parse(String(dateVal).includes(" ") ? String(dateVal).replace(" ", "T") : String(dateVal));
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
 export async function getTransactionNoteSuggestions() {
+  if (noteSuggestionsCache && noteSuggestionsCache.revision === queryDataRevision) {
+    return noteSuggestionsCache.items;
+  }
+
   if (Platform.OS === "web") {
     const transactionsRes = await executeSql("SELECT * FROM transactions ORDER BY date DESC, id DESC");
     const categoriesRes = await executeSql("SELECT * FROM categories");
-    const categories = [];
+    const categoryById = new Map();
     for (let i = 0; i < categoriesRes.rows.length; i++) {
-      categories.push(categoriesRes.rows.item(i));
+      const cat = categoriesRes.rows.item(i);
+      categoryById.set(String(cat.id), cat);
     }
     const allTxs = [];
     for (let i = 0; i < transactionsRes.rows.length; i++) {
@@ -717,6 +813,7 @@ export async function getTransactionNoteSuggestions() {
             fromAccount: null,
             toAccount: null,
             date: tx.date,
+            dateMs: parseTimestampMs(tx.date),
           });
         }
         const grp = transferGroups.get(tx.transfer_group_id);
@@ -726,11 +823,10 @@ export async function getTransactionNoteSuggestions() {
           grp.toAccount = tx.source_id;
         }
       } else {
-        const category = categories.find(
-          (c) => String(c.id) === String(tx.category_id),
-        );
+        const category = categoryById.get(String(tx.category_id));
         const txType = tx.type || "expense";
         const key = `${txType}_${tx.notes.toLowerCase().trim()}`;
+        const txMs = parseTimestampMs(tx.date);
         if (!nonTransferMap[key]) {
           nonTransferMap[key] = {
             notes: tx.notes,
@@ -743,11 +839,13 @@ export async function getTransactionNoteSuggestions() {
             type: txType,
             usage_count: 1,
             last_used: tx.date,
+            _lastUsedMs: txMs,
           };
         } else {
           nonTransferMap[key].usage_count++;
-          if (new Date(tx.date) > new Date(nonTransferMap[key].last_used)) {
+          if (txMs > nonTransferMap[key]._lastUsedMs) {
             nonTransferMap[key].last_used = tx.date;
+            nonTransferMap[key]._lastUsedMs = txMs;
             if (tx.category_id) nonTransferMap[key].category_id = tx.category_id;
           }
         }
@@ -755,7 +853,7 @@ export async function getTransactionNoteSuggestions() {
     }
 
     const transferNotesMap = new Map();
-    for (const [groupId, grp] of transferGroups.entries()) {
+    for (const [, grp] of transferGroups.entries()) {
       if (!grp.fromAccount || !grp.toAccount || grp.fromAccount === grp.toAccount) continue;
       const noteKey = grp.notes.toLowerCase().trim();
       if (!transferNotesMap.has(noteKey)) {
@@ -770,12 +868,14 @@ export async function getTransactionNoteSuggestions() {
           color: "#3B82F6",
           usage_count: 1,
           last_used: grp.date,
+          _lastUsedMs: grp.dateMs,
         });
       } else {
         const existing = transferNotesMap.get(noteKey);
         existing.usage_count++;
-        if (new Date(grp.date) > new Date(existing.last_used)) {
+        if (grp.dateMs > existing._lastUsedMs) {
           existing.last_used = grp.date;
+          existing._lastUsedMs = grp.dateMs;
           existing.source_id = grp.fromAccount;
           existing.to_account = grp.toAccount;
         }
@@ -787,10 +887,13 @@ export async function getTransactionNoteSuggestions() {
       ...Array.from(transferNotesMap.values()),
     ];
 
-    return allSuggestions.sort((a, b) => {
+    allSuggestions.sort((a, b) => {
       if (b.usage_count !== a.usage_count) return b.usage_count - a.usage_count;
-      return new Date(b.last_used) - new Date(a.last_used);
+      return (b._lastUsedMs || 0) - (a._lastUsedMs || 0);
     });
+
+    noteSuggestionsCache = { revision: queryDataRevision, items: allSuggestions };
+    return allSuggestions;
   }
 
   try {
@@ -820,6 +923,7 @@ export async function getTransactionNoteSuggestions() {
         color: item.color || "#4B7CF3",
         usage_count: item.usage_count,
         last_used: item.last_used,
+        _lastUsedMs: parseTimestampMs(item.last_used),
       });
     }
 
@@ -840,6 +944,7 @@ export async function getTransactionNoteSuggestions() {
           fromAccount: null,
           toAccount: null,
           date: row.date,
+          dateMs: parseTimestampMs(row.date),
         });
       }
       const grp = transferGroups.get(row.transfer_group_id);
@@ -851,7 +956,7 @@ export async function getTransactionNoteSuggestions() {
     }
 
     const transferNotesMap = new Map();
-    for (const [groupId, grp] of transferGroups.entries()) {
+    for (const [, grp] of transferGroups.entries()) {
       if (!grp.fromAccount || !grp.toAccount || grp.fromAccount === grp.toAccount) continue;
       const noteKey = grp.notes.toLowerCase().trim();
       if (!transferNotesMap.has(noteKey)) {
@@ -866,12 +971,14 @@ export async function getTransactionNoteSuggestions() {
           color: "#3B82F6",
           usage_count: 1,
           last_used: grp.date,
+          _lastUsedMs: grp.dateMs,
         });
       } else {
         const existing = transferNotesMap.get(noteKey);
         existing.usage_count++;
-        if (new Date(grp.date) > new Date(existing.last_used)) {
+        if (grp.dateMs > existing._lastUsedMs) {
           existing.last_used = grp.date;
+          existing._lastUsedMs = grp.dateMs;
           existing.source_id = grp.fromAccount;
           existing.to_account = grp.toAccount;
         }
@@ -879,10 +986,13 @@ export async function getTransactionNoteSuggestions() {
     }
 
     const all = [...suggestions, ...Array.from(transferNotesMap.values())];
-    return all.sort((a, b) => {
+    all.sort((a, b) => {
       if (b.usage_count !== a.usage_count) return b.usage_count - a.usage_count;
-      return new Date(b.last_used) - new Date(a.last_used);
+      return (b._lastUsedMs || 0) - (a._lastUsedMs || 0);
     });
+
+    noteSuggestionsCache = { revision: queryDataRevision, items: all };
+    return all;
   } catch (error) {
     console.error("getTransactionNoteSuggestions SQL error:", error);
     return [];
@@ -895,8 +1005,82 @@ export async function getTransactionById(id) {
   return res.rows.item(0);
 }
 
+export async function getTransactionsByLoanId(loanId) {
+  if (!loanId) return [];
+  try {
+    const [txRes, catRes, srcRes] = await Promise.all([
+      executeSql(
+        "SELECT * FROM transactions WHERE loan_id = ? ORDER BY date DESC, id DESC",
+        [Number(loanId)],
+      ),
+      executeSql("SELECT * FROM categories"),
+      executeSql("SELECT * FROM sources"),
+    ]);
+
+    const txs = sqlRowsToArray(txRes);
+    if (txs.length === 0) return [];
+
+    const categoryMap = new Map();
+    for (const c of sqlRowsToArray(catRes)) {
+      categoryMap.set(String(c.id), c.name);
+    }
+
+    const sourceMap = new Map();
+    for (const s of sqlRowsToArray(srcRes)) {
+      sourceMap.set(String(s.id), s.name);
+    }
+
+    const enriched = txs.map((t) => ({
+      ...t,
+      category_name: categoryMap.get(String(t.category_id)),
+      source_name: sourceMap.get(String(t.source_id)),
+    }));
+
+    enriched.sort(
+      (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
+    );
+
+    return enriched;
+  } catch (error) {
+    console.error("getTransactionsByLoanId error:", error);
+    return [];
+  }
+}
+
 export async function getSourceTransactionBalances() {
   try {
+    if (Platform.OS !== "web") {
+      const result = await executeSql(`
+        SELECT source_id, type, SUM(amount) as total
+        FROM transactions
+        WHERE source_id IS NOT NULL
+        GROUP BY source_id, type
+      `);
+      const rows = result?.rows;
+      const balanceMap = {};
+      if (!rows || !Number.isFinite(rows.length)) {
+        return balanceMap;
+      }
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows.item(i);
+        if (row?.source_id === null || row?.source_id === undefined) {
+          continue;
+        }
+        const sourceId = String(row.source_id);
+        const total = Number(row.total || 0);
+        if (!balanceMap[sourceId]) {
+          balanceMap[sourceId] = 0;
+        }
+        const type = String(row.type || "").toLowerCase();
+        if (type === "income" || type === "credit") {
+          balanceMap[sourceId] += total;
+        } else if (type === "expense" || type === "debit") {
+          balanceMap[sourceId] -= total;
+        }
+      }
+      return balanceMap;
+    }
+
     const result = await executeSql(`
       SELECT source_id, type, amount
       FROM transactions
@@ -936,6 +1120,15 @@ export async function getHomeExpenseTransactions(referenceDate = new Date()) {
   try {
     const year = referenceDate.getFullYear();
     const month = referenceDate.getMonth();
+    const cacheKey = `${year}-${month}`;
+
+    if (
+      homeExpenseCache &&
+      homeExpenseCache.revision === queryDataRevision &&
+      homeExpenseCache.key === cacheKey
+    ) {
+      return homeExpenseCache.rows;
+    }
 
     // Create local bounds for the current month
     const startObj = new Date(year, month, 1, 0, 0, 0, 0);
@@ -986,6 +1179,12 @@ export async function getHomeExpenseTransactions(referenceDate = new Date()) {
         return b.id - a.id;
       });
     }
+
+    homeExpenseCache = {
+      revision: queryDataRevision,
+      key: cacheKey,
+      rows,
+    };
 
     return rows;
   } catch (error) {
@@ -1038,8 +1237,17 @@ export async function getAllTransactionsByYears(years = 3) {
 }
 
 export async function getCategoryAndSourceUsage(years = 1) {
+  const normalizedYears = Math.max(1, Number(years) || 1);
+  if (
+    usageStatsCache &&
+    usageStatsCache.revision === queryDataRevision &&
+    usageStatsCache.years === normalizedYears
+  ) {
+    return usageStatsCache.data;
+  }
+
   if (Platform.OS === "web") {
-    const transactions = await getAllTransactionsByYears(years);
+    const transactions = await getAllTransactionsByYears(normalizedYears);
     const categoryCount = {};
     const sourceCount = {};
     (transactions || []).forEach((txn) => {
@@ -1054,11 +1262,12 @@ export async function getCategoryAndSourceUsage(years = 1) {
         sourceCount[sourceKey] = (sourceCount[sourceKey] || 0) + 1;
       }
     });
-    return { categoryCount, sourceCount };
+    const result = { categoryCount, sourceCount };
+    usageStatsCache = { revision: queryDataRevision, years: normalizedYears, data: result };
+    return result;
   }
 
   try {
-    const normalizedYears = Math.max(1, Number(years) || 1);
     const cutoffDate = new Date();
     cutoffDate.setHours(0, 0, 0, 0);
     cutoffDate.setFullYear(cutoffDate.getFullYear() - normalizedYears);
@@ -1097,7 +1306,9 @@ export async function getCategoryAndSourceUsage(years = 1) {
         srcRes.rows.item(i).count;
     }
 
-    return { categoryCount, sourceCount };
+    const result = { categoryCount, sourceCount };
+    usageStatsCache = { revision: queryDataRevision, years: normalizedYears, data: result };
+    return result;
   } catch (error) {
     console.error("getCategoryAndSourceUsage error:", error);
     return { categoryCount: {}, sourceCount: {} };
@@ -1455,10 +1666,16 @@ function getQuickPeriodRange(period, referenceDate = new Date()) {
 
 let queryDataRevision = 0;
 let lastQueryCache = null;
+let noteSuggestionsCache = null;
+let usageStatsCache = null;
+let homeExpenseCache = null;
 
 export function invalidateTransactionsQueryCache() {
   queryDataRevision += 1;
   lastQueryCache = null;
+  noteSuggestionsCache = null;
+  usageStatsCache = null;
+  homeExpenseCache = null;
 }
 
 if (events && typeof events.on === "function") {

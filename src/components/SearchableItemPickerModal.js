@@ -53,6 +53,8 @@ export default function SearchableItemPickerModal({
     return items.filter(item => (item.name || '').toLowerCase().includes(lower));
   }, [items, searchText]);
 
+  if (!visible) return null;
+
   const cardBg = isDarkMode ? (theme?.cardBg || '#1E232A') : '#FFFFFF';
   const textPrimary = isDarkMode ? '#F3F4F6' : '#111827';
   const textSecondary = isDarkMode ? '#9CA3AF' : '#6B7280';

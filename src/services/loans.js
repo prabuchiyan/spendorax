@@ -1,4 +1,4 @@
-import { executeSql } from "../database/db";
+import { executeSql, executeBatch } from "../database/db";
 import events from "./events";
 import { createTransaction, getTransactionById } from "./transactions";
 import calc from "./loanCalculations";
@@ -1110,22 +1110,38 @@ export async function recalculateLoanFromLinkedTransactions(loanId) {
     totalPaid = +(totalPaid + amount).toFixed(2);
   }
 
-  // ── DB writes: loan_payments only ──
-  // Delete all existing loan_payment rows for this loan in ONE query,
-  // then bulk-insert the recomputed ones. Much faster than per-row upsert.
-  await executeSql(`DELETE FROM loan_payments WHERE loan_id = ?`, [loanId]);
-
+  // ── DB writes: single atomic batch transaction (1 disk sync instead of 2N+2) ──
   const lpRows = Object.values(lpMap);
+  const txById = new Map(txs.map((t) => [Number(t.id), t]));
+
+  let newStatus =
+    outstanding <= 0 && computedPrincipalAmount > 0 && totalPaid > 0 ? "Closed" : "Active";
+
+  if (totalPaid <= 0) {
+    newStatus = "Active";
+  }
+
+  const remainingMonths = calc.calculateRemainingMonths(
+    outstanding,
+    loan.emi_amount || 0,
+    loan.interest_rate,
+  );
+
+  const statements = [
+    { sql: `DELETE FROM loan_payments WHERE loan_id = ?`, params: [loanId] },
+  ];
+
+  const nowIsoStr = new Date().toISOString();
   for (const lp of lpRows) {
-    await executeSql(
-      `INSERT INTO loan_payments
+    statements.push({
+      sql: `INSERT INTO loan_payments
          (loan_id, payment_date, payment_amount, principal_component,
           interest_component, remaining_balance, payment_type,
           payment_source_id, payment_category_id, transaction_id, remarks)
        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      [
+      params: [
         loanId,
-        lp.date || new Date().toISOString(),
+        lp.date || nowIsoStr,
         lp.amount,
         lp.principalComponent,
         lp.interestComponent,
@@ -1136,46 +1152,33 @@ export async function recalculateLoanFromLinkedTransactions(loanId) {
         lp.txId,
         lp.notes,
       ],
-    );
+    });
 
-    await executeSql(
-      `UPDATE transactions 
-       SET principal_component = ?,
-           interest_component = ?,
-           outstanding_after_payment = ?
-       WHERE id = ?`,
-      [
-        lp.principalComponent,
-        lp.interestComponent,
-        lp.remainingBalance,
-        lp.txId,
-      ],
-    );
+    const origTx = txById.get(Number(lp.txId));
+    if (
+      !origTx ||
+      Number(origTx.principal_component) !== Number(lp.principalComponent) ||
+      Number(origTx.interest_component) !== Number(lp.interestComponent) ||
+      Number(origTx.outstanding_after_payment) !== Number(lp.remainingBalance)
+    ) {
+      statements.push({
+        sql: `UPDATE transactions 
+         SET principal_component = ?,
+             interest_component = ?,
+             outstanding_after_payment = ?
+         WHERE id = ?`,
+        params: [
+          lp.principalComponent,
+          lp.interestComponent,
+          lp.remainingBalance,
+          lp.txId,
+        ],
+      });
+    }
   }
 
-  // ── Single loan row update ──
-  let newStatus =
-    outstanding <= 0 && computedPrincipalAmount > 0 && totalPaid > 0 ? "Closed" : "Active";
-
-  if (totalPaid <= 0) {
-    newStatus = "Active";
-  }
-
-  console.log("LOAN RECALCULATE STATUS CHECK:", {
-    outstanding,
-    computedPrincipalAmount,
-    totalPaid,
-    newStatus,
-  });
-
-  const remainingMonths = calc.calculateRemainingMonths(
-    outstanding,
-    loan.emi_amount || 0,
-    loan.interest_rate,
-  );
-
-  await executeSql(
-    `UPDATE loans
+  statements.push({
+    sql: `UPDATE loans
      SET outstanding_amount = ?,
          principal_amount   = ?,
          principal_paid     = ?,
@@ -1185,7 +1188,7 @@ export async function recalculateLoanFromLinkedTransactions(loanId) {
          status             = ?,
          updated_at         = datetime('now')
      WHERE id = ?`,
-    [
+    params: [
       Math.max(0, outstanding),
       computedPrincipalAmount,
       principalPaid,
@@ -1195,7 +1198,15 @@ export async function recalculateLoanFromLinkedTransactions(loanId) {
       newStatus,
       loanId,
     ],
-  );
+  });
+
+  if (typeof executeBatch === "function") {
+    await executeBatch(statements);
+  } else {
+    for (const stmt of statements) {
+      await executeSql(stmt.sql, stmt.params);
+    }
+  }
 
   // ── Emit with guard so listeners don't re-trigger ──
   _isRecalculating = true;
@@ -1218,11 +1229,14 @@ export async function recalculateLoanFromLinkedTransactions(loanId) {
   };
 }
 
-export async function linkTransactionToLoan(transactionId, loanId, opts = {}) {
+export async function linkTransactionToLoan(transactionId, loanId, opts = {}, options = {}) {
   if (!transactionId || !loanId) throw new Error("Missing params");
+  const { skipEvent = false } = options || {};
   const tx = await getTransactionById(transactionId);
   if (!tx) throw new Error("Transaction not found");
   if (tx.transfer_group_id) throw new Error("Cannot link transfer transaction");
+
+  const previousLoanId = tx.loan_id ? Number(tx.loan_id) : null;
 
   // update transaction with loan info
   const fields = {
@@ -1240,20 +1254,28 @@ export async function linkTransactionToLoan(transactionId, loanId, opts = {}) {
     ],
   );
 
+  // If moving from another loan, recalculate the previous loan too
+  if (previousLoanId && previousLoanId !== Number(loanId)) {
+    await recalculateLoanFromLinkedTransactions(previousLoanId);
+  }
+
   // run recalculation for the loan
   await recalculateLoanFromLinkedTransactions(loanId);
 
-  try {
-    events.emit("transactionsChanged", {
-      action: "link",
-      id: transactionId,
-      loanId,
-    });
-  } catch (e) {}
+  if (!skipEvent) {
+    try {
+      events.emit("transactionsChanged", {
+        action: "link",
+        id: transactionId,
+        loanId,
+      });
+    } catch (e) {}
+  }
 }
 
-export async function unlinkTransactionFromLoan(transactionId) {
+export async function unlinkTransactionFromLoan(transactionId, options = {}) {
   if (!transactionId) throw new Error("Missing transactionId");
+  const { skipEvent = false, awaitNotifications = false } = options || {};
 
   const tx = await getTransactionById(transactionId);
   if (!tx) throw new Error("Transaction not found");
@@ -1278,14 +1300,20 @@ export async function unlinkTransactionFromLoan(transactionId) {
   await recalculateLoanFromLinkedTransactions(loanId);
 
   try {
-    events.emit("transactionsChanged", {
-      action: "unlink",
-      id: transactionId,
-      loanId,
-    });
+    if (!skipEvent) {
+      events.emit("transactionsChanged", {
+        action: "unlink",
+        id: transactionId,
+        loanId,
+      });
+    }
     events.emit("loansChanged", { action: "update", id: loanId });
     const { syncLoanEmiNotifications } = require('./notificationService');
-    await syncLoanEmiNotifications();
+    if (awaitNotifications) {
+      await syncLoanEmiNotifications();
+    } else {
+      syncLoanEmiNotifications().catch(() => {});
+    }
   } catch (e) {
     console.warn(e);
   }

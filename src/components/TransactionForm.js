@@ -40,7 +40,9 @@ import {
   getAvailableBillsForTransactionLink,
   linkBillToTransaction,
   unlinkBillFromTransaction,
+  emitBillsChanged,
 } from "../services/bills";
+import events from "../services/events";
 import { Snackbar, Button as PaperButton } from "react-native-paper";
 import { MaterialCommunityIcons, Feather } from "@expo/vector-icons";
 import CategoryCreateScreen from "../screens/CategoryCreateScreen";
@@ -278,23 +280,29 @@ export default function TransactionForm({
           })
           .catch(() => { });
 
-        // Fetch available bills for linking
-        getAvailableBillsForTransactionLink(isEdit && transaction?.id ? transaction.id : null)
-          .then((bills) => {
-            if (cancelled) return;
-            setAvailableBills(bills || []);
-          })
-          .catch(() => { });
-
         if (isEdit && transaction?.id) {
           getBillsForTransaction(transaction.id, true)
             .then((bills) => {
               if (cancelled) return;
-              setLinkedBills(bills || []);
-              setHasLinkedBill(bills?.length > 0);
-              if (bills && bills.length > 0) {
-                setSelectedBillId(bills[0].id);
+              const safeBills = bills || [];
+              setLinkedBills(safeBills);
+              setHasLinkedBill(safeBills.length > 0);
+              if (safeBills.length > 0) {
+                setSelectedBillId(safeBills[0].id);
               }
+              return getAvailableBillsForTransactionLink(transaction.id, safeBills)
+                .then((availBills) => {
+                  if (cancelled) return;
+                  setAvailableBills(availBills || []);
+                });
+            })
+            .catch(() => { });
+        } else {
+          // Fetch available bills for linking
+          getAvailableBillsForTransactionLink(null)
+            .then((bills) => {
+              if (cancelled) return;
+              setAvailableBills(bills || []);
             })
             .catch(() => { });
         }
@@ -445,22 +453,28 @@ export default function TransactionForm({
         }
         try {
           if (isEdit && transaction && transaction.transfer_group_id) {
-            await updateTransfer({
-              groupId: transaction.transfer_group_id,
-              fromAccount: sourceId,
-              toAccount,
-              amount: val,
-              note: notes.trim(),
-              date,
-            });
+            await updateTransfer(
+              {
+                groupId: transaction.transfer_group_id,
+                fromAccount: sourceId,
+                toAccount,
+                amount: val,
+                note: notes.trim(),
+                date,
+              },
+              { skipCreditCardRefresh: true, skipEvent: true }
+            );
           } else {
-            await createTransfer({
-              fromAccount: sourceId,
-              toAccount,
-              amount: val,
-              note: notes.trim(),
-              date,
-            });
+            await createTransfer(
+              {
+                fromAccount: sourceId,
+                toAccount,
+                amount: val,
+                note: notes.trim(),
+                date,
+              },
+              { skipCreditCardRefresh: true, skipEvent: true }
+            );
           }
         } catch (e) {
           setSnackbarMsg(e?.message || "Transfer failed");
@@ -469,6 +483,24 @@ export default function TransactionForm({
           return;
         }
         id = "transfer";
+
+        try {
+          await onCardTransactionChanged([
+            sourceId,
+            toAccount,
+            isEdit ? transaction?.source_id : null,
+            isEdit ? transaction?.toAccount : null,
+          ]);
+        } catch (e) {
+          console.warn("[TransactionForm] onCardTransactionChanged failed:", e);
+        }
+
+        try {
+          events.emit("transactionsChanged", {
+            action: isEdit ? "update" : "create",
+            transferGroupId: transaction?.transfer_group_id || null,
+          });
+        } catch (e) { }
       } else {
         const transactionData = {
           type,
@@ -479,20 +511,36 @@ export default function TransactionForm({
           notes: notes.trim(),
           is_counted: isCounted ? 1 : 0,
         };
+        let emittedDeferredTxEvent = false;
+        let billUpdated = false;
         try {
           if (isEdit && transaction && transaction.id) {
-            id = await updateTransaction(transaction.id, transactionData);
+            const willChangeLoan = selectedLoanId !== transaction.loan_id;
+            const initialBillId = linkedBills[0]?.id || null;
+            const willChangeBill = selectedBillId !== initialBillId;
+
+            id = await updateTransaction(transaction.id, transactionData, {
+              skipCreditCardRefresh: true,
+              skipEvent: willChangeLoan || willChangeBill,
+              skipLoanRecalc: willChangeLoan,
+            });
+            emittedDeferredTxEvent = willChangeLoan || willChangeBill;
 
             // Loan linking updates
-            if (selectedLoanId !== transaction.loan_id) {
+            if (willChangeLoan) {
               try {
                 if (transaction.loan_id && !selectedLoanId) {
-                  await unlinkTransactionFromLoan(transaction.id);
+                  await unlinkTransactionFromLoan(transaction.id, { skipEvent: true });
                 } else if (selectedLoanId) {
-                  await linkTransactionToLoan(transaction.id, selectedLoanId, {
-                    paymentType: selectedLoanPaymentType || "LINKED",
-                    linkedDate: date,
-                  });
+                  await linkTransactionToLoan(
+                    transaction.id,
+                    selectedLoanId,
+                    {
+                      paymentType: selectedLoanPaymentType || "LINKED",
+                      linkedDate: date,
+                    },
+                    { skipEvent: true }
+                  );
                 }
               } catch (e) {
                 console.warn(e);
@@ -500,40 +548,62 @@ export default function TransactionForm({
             }
 
             // Bill linking updates
-            const initialBillId = linkedBills[0]?.id || null;
-            if (selectedBillId !== initialBillId) {
+            if (willChangeBill) {
+              billUpdated = true;
               try {
                 if (initialBillId && !selectedBillId) {
-                  await unlinkBillFromTransaction(initialBillId, transaction.id);
+                  await unlinkBillFromTransaction(initialBillId, transaction.id, {
+                    skipEvents: true,
+                  });
                 } else if (selectedBillId) {
                   if (initialBillId) {
-                    await unlinkBillFromTransaction(initialBillId, transaction.id);
+                    await unlinkBillFromTransaction(initialBillId, transaction.id, {
+                      skipCardScheduler: true,
+                      skipEvents: true,
+                    });
                   }
-                  await linkBillToTransaction(selectedBillId, transaction.id);
+                  await linkBillToTransaction(selectedBillId, transaction.id, "expense", {
+                    skipEvents: true,
+                  });
                 }
               } catch (e) {
                 console.warn("[TransactionForm] Bill link update failed:", e);
               }
             }
           } else {
-            id = await createTransaction(transactionData);
+            const willLinkLoan = Boolean(selectedLoanId);
+            const willLinkBill = Boolean(selectedBillId);
+
+            id = await createTransaction(transactionData, {
+              skipCreditCardRefresh: true,
+              skipEvent: willLinkLoan || willLinkBill,
+            });
+            emittedDeferredTxEvent = willLinkLoan || willLinkBill;
 
             // Loan link on create
-            if (selectedLoanId) {
+            if (willLinkLoan) {
               try {
-                await linkTransactionToLoan(id, selectedLoanId, {
-                  paymentType: selectedLoanPaymentType || "LINKED",
-                  linkedDate: date,
-                });
+                await linkTransactionToLoan(
+                  id,
+                  selectedLoanId,
+                  {
+                    paymentType: selectedLoanPaymentType || "LINKED",
+                    linkedDate: date,
+                  },
+                  { skipEvent: true }
+                );
               } catch (e) {
                 console.warn(e);
               }
             }
 
             // Bill link on create
-            if (selectedBillId) {
+            if (willLinkBill) {
+              billUpdated = true;
               try {
-                await linkBillToTransaction(selectedBillId, id);
+                await linkBillToTransaction(selectedBillId, id, "expense", {
+                  skipEvents: true,
+                });
               } catch (e) {
                 console.warn("[TransactionForm] Bill link on create failed:", e);
               }
@@ -545,16 +615,28 @@ export default function TransactionForm({
           setSubmitting(false);
           return;
         }
-      }
 
-      try {
-        const affectedSourceId = sourceId;
-        await onCardTransactionChanged(affectedSourceId);
-        if (type === "transfer" && toAccount) {
-          await onCardTransactionChanged(toAccount);
+        try {
+          await onCardTransactionChanged(
+            isEdit ? [sourceId, transaction?.source_id] : sourceId
+          );
+        } catch (e) {
+          console.warn("[TransactionForm] onCardTransactionChanged failed:", e);
         }
-      } catch (e) {
-        console.warn("[TransactionForm] onCardTransactionChanged failed:", e);
+
+        if (emittedDeferredTxEvent) {
+          try {
+            events.emit("transactionsChanged", {
+              action: isEdit ? "update" : "create",
+              id: isEdit ? transaction?.id : id,
+            });
+          } catch (e) { }
+        }
+        if (billUpdated) {
+          try {
+            emitBillsChanged();
+          } catch (e) { }
+        }
       }
 
       setIsDirty(false);
@@ -580,10 +662,10 @@ export default function TransactionForm({
   const handleDelete = async () => {
     setSubmitting(true);
     try {
-      await deleteTransaction(transaction.id);
+      await deleteTransaction(transaction.id, { skipCreditCardRefresh: true });
       try {
-        if (transaction.source_id) {
-          await onCardTransactionChanged(transaction.source_id);
+        if (transaction.source_id || transaction.toAccount) {
+          await onCardTransactionChanged([transaction.source_id, transaction.toAccount]);
         }
       } catch (e) {
         console.warn(
@@ -665,13 +747,28 @@ export default function TransactionForm({
   const currentModalSources = selectingFor === "to" ? destinationSources : sortedSources;
 
   // Selected Objects
-  const selectedCategory = categories.find((c) => c.id === categoryId);
-  const selectedSource = sources.find((s) => s.id === sourceId);
-  const selectedToAccount = sources.find((s) => s.id === toAccount);
-  const selectedLoan = loansList.find((l) => l.id === selectedLoanId);
-  const selectedBill =
-    availableBills.find((b) => b.id === selectedBillId) ||
-    linkedBills.find((b) => b.id === selectedBillId);
+  const selectedCategory = useMemo(
+    () => categories.find((c) => c.id === categoryId),
+    [categories, categoryId]
+  );
+  const selectedSource = useMemo(
+    () => sources.find((s) => s.id === sourceId),
+    [sources, sourceId]
+  );
+  const selectedToAccount = useMemo(
+    () => sources.find((s) => s.id === toAccount),
+    [sources, toAccount]
+  );
+  const selectedLoan = useMemo(
+    () => loansList.find((l) => l.id === selectedLoanId),
+    [loansList, selectedLoanId]
+  );
+  const selectedBill = useMemo(
+    () =>
+      availableBills.find((b) => b.id === selectedBillId) ||
+      linkedBills.find((b) => b.id === selectedBillId),
+    [availableBills, linkedBills, selectedBillId]
+  );
 
   // Filtered Available Bills (ONLY unpaid or partially paid bills)
   const searchedBills = useMemo(() => {
@@ -690,21 +787,26 @@ export default function TransactionForm({
   }, [availableBills, billSearch]);
 
   // Loans list for loan modal
-  const activeLoans = loansList.filter(
-    (loan) => String(loan.status || "").toLowerCase() === "active"
+  const activeLoans = useMemo(
+    () => loansList.filter((loan) => String(loan.status || "").toLowerCase() === "active"),
+    [loansList]
   );
-  const closedLoans = loansList.filter(
-    (loan) => String(loan.status || "").toLowerCase() === "closed"
+  const closedLoans = useMemo(
+    () => loansList.filter((loan) => String(loan.status || "").toLowerCase() === "closed"),
+    [loansList]
   );
-  const baseLoans = loanTab === "active" ? activeLoans : closedLoans;
-  const filteredLoans = baseLoans
-    .sort((a, b) => b.id - a.id)
-    .filter(
-      (l) =>
-        (l.loan_name || "").toLowerCase().includes(loanSearch.toLowerCase()) ||
-        (l.lender || "").toLowerCase().includes(loanSearch.toLowerCase()) ||
-        (l.loan_type || "").toLowerCase().includes(loanSearch.toLowerCase())
-    );
+  const filteredLoans = useMemo(() => {
+    const baseLoans = loanTab === "active" ? activeLoans : closedLoans;
+    const searchLower = loanSearch.toLowerCase();
+    return [...baseLoans]
+      .sort((a, b) => b.id - a.id)
+      .filter(
+        (l) =>
+          (l.loan_name || "").toLowerCase().includes(searchLower) ||
+          (l.lender || "").toLowerCase().includes(searchLower) ||
+          (l.loan_type || "").toLowerCase().includes(searchLower)
+      );
+  }, [loanTab, activeLoans, closedLoans, loanSearch]);
 
   const handleTypeSwitch = (newType) => {
     if (type === newType) return;
@@ -2419,59 +2521,63 @@ export default function TransactionForm({
         </ResponsiveBottomSheet>
 
         {/* MODAL 6: CREATE CATEGORY MODAL */}
-        <Modal
-          visible={showCategoryCreateModal}
-          animationType="slide"
-          onRequestClose={() => setShowCategoryCreateModal(false)}
-        >
-          <CategoryCreateScreen
-            route={{
-              params: {
-                currentType: type,
-                onCategoryCreated: async (newCategory) => {
-                  const cats = await getCategories(true);
-                  setCategories(cats);
-                  setCategoryId(newCategory.id);
-                  requestAnimationFrame(() => {
-                    setShowCategoryCreateModal(false);
-                    setShowCategoryModal(false);
-                  });
+        {showCategoryCreateModal && (
+          <Modal
+            visible={showCategoryCreateModal}
+            animationType="slide"
+            onRequestClose={() => setShowCategoryCreateModal(false)}
+          >
+            <CategoryCreateScreen
+              route={{
+                params: {
+                  currentType: type,
+                  onCategoryCreated: async (newCategory) => {
+                    const cats = await getCategories(true);
+                    setCategories(cats);
+                    setCategoryId(newCategory.id);
+                    requestAnimationFrame(() => {
+                      setShowCategoryCreateModal(false);
+                      setShowCategoryModal(false);
+                    });
+                  },
                 },
-              },
-            }}
-            navigation={{
-              goBack: () => setShowCategoryCreateModal(false),
-            }}
-          />
-        </Modal>
+              }}
+              navigation={{
+                goBack: () => setShowCategoryCreateModal(false),
+              }}
+            />
+          </Modal>
+        )}
 
         {/* MODAL 7: CREATE SOURCE MODAL */}
-        <Modal
-          visible={showSourceCreateModal}
-          animationType="slide"
-          onRequestClose={() => setShowSourceCreateModal(false)}
-        >
-          <SourceCreateScreen
-            route={{
-              params: {
-                onSourceCreated: async () => {
-                  const updatedSources = await getSources(true);
-                  setSources(updatedSources);
-                  const newestSource = [...updatedSources].sort((a, b) => b.id - a.id)[0];
-                  requestAnimationFrame(() => {
-                    if (newestSource) {
-                      if (selectingFor === "to") setToAccount(newestSource.id);
-                      else setSourceId(newestSource.id);
-                    }
-                    setShowSourceCreateModal(false);
-                    setShowSourceModal(false);
-                  });
+        {showSourceCreateModal && (
+          <Modal
+            visible={showSourceCreateModal}
+            animationType="slide"
+            onRequestClose={() => setShowSourceCreateModal(false)}
+          >
+            <SourceCreateScreen
+              route={{
+                params: {
+                  onSourceCreated: async () => {
+                    const updatedSources = await getSources(true);
+                    setSources(updatedSources);
+                    const newestSource = [...updatedSources].sort((a, b) => b.id - a.id)[0];
+                    requestAnimationFrame(() => {
+                      if (newestSource) {
+                        if (selectingFor === "to") setToAccount(newestSource.id);
+                        else setSourceId(newestSource.id);
+                      }
+                      setShowSourceCreateModal(false);
+                      setShowSourceModal(false);
+                    });
+                  },
                 },
-              },
-            }}
-            navigation={{ goBack: () => setShowSourceCreateModal(false) }}
-          />
-        </Modal>
+              }}
+              navigation={{ goBack: () => setShowSourceCreateModal(false) }}
+            />
+          </Modal>
+        )}
 
         {/* DATE & TIME PICKER */}
         <MuiDateTimePicker

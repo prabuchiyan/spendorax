@@ -355,6 +355,18 @@ export async function initDB() {
       try {
         await executeSql(`CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date);`);
         await executeSql(`CREATE INDEX IF NOT EXISTS idx_transactions_transfer_group ON transactions(transfer_group_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_transactions_source_id ON transactions(source_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_transactions_category_id ON transactions(category_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_transactions_loan_id ON transactions(loan_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_transactions_type_date ON transactions(type, date);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_bill_linked_tx_bill_id ON bill_linked_transactions(bill_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_bill_linked_tx_tx_id ON bill_linked_transactions(transaction_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_bills_parent_bill_id ON bills(parent_bill_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_bills_deleted_at ON bills(deleted_at);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_credit_cards_source_id ON credit_cards(source_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_cc_statements_card_id ON credit_card_statements(card_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_cc_statements_bill_id ON credit_card_statements(bill_id);`);
+        await executeSql(`CREATE INDEX IF NOT EXISTS idx_loan_payments_loan_id ON loan_payments(loan_id);`);
       } catch (e) {
         // Ignore on unsupported SQLite shims
       }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -444,7 +444,13 @@ export default function ReportsScreen() {
     };
   }, [isDarkMode, theme]);
 
+  const hasLoadedRef = useRef(false);
+  const dirtyRef = useRef(true);
+  const isFocusedRef = useRef(false);
+
   const loadData = useCallback(async (showSpinner = false) => {
+    dirtyRef.current = false;
+    hasLoadedRef.current = true;
     try {
       if (showSpinner) setLoading(true);
       const [tx, cats] = await Promise.all([
@@ -466,20 +472,29 @@ export default function ReportsScreen() {
 
   useFocusEffect(
     useCallback(() => {
+      isFocusedRef.current = true;
       let active = true;
-      InteractionManager.runAfterInteractions(() => {
-        if (active) {
-          loadData(transactions.length === 0);
+      const interactionTask = InteractionManager.runAfterInteractions(() => {
+        if (active && (!hasLoadedRef.current || dirtyRef.current)) {
+          loadData(!hasLoadedRef.current);
         }
       });
       return () => {
         active = false;
+        isFocusedRef.current = false;
+        interactionTask?.cancel?.();
       };
-    }, [loadData, transactions.length])
+    }, [loadData])
   );
 
   useEffect(() => {
-    const refresh = () => loadData(false);
+    const refresh = () => {
+      dirtyRef.current = true;
+      if (!isFocusedRef.current) {
+        return;
+      }
+      loadData(false);
+    };
     events.on('transactionsChanged', refresh);
     return () => {
       events.off('transactionsChanged', refresh);

@@ -1,39 +1,136 @@
-import { Platform, InteractionManager } from 'react-native';
+import { Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import * as DocumentPicker from 'expo-document-picker';
-import { executeSql } from '../database/db';
+import { executeSql, executeBatch } from '../database/db';
 import { clearAllTables } from '../database/init';
-import { getCategories, createCategory } from './categories';
-import { getSources, createSource } from './sources';
-import { getTransactions, createTransaction } from './transactions';
-import { getBudgets, createBudget } from './budgets';
+import { getCategories } from './categories';
+import { getSources } from './sources';
+import { getTransactions } from './transactions';
+import { getBudgets } from './budgets';
 import { getBills } from './bills';
 import { getLoans } from './loans';
 import { getNotifications, updateNotification, getNotificationByType } from '../database/notifications';
 import { rescheduleAll, syncBillNotifications } from './notificationService';
+import { parseBackupPeriod, sliceBackupForRestore } from '../utils/backupSliceUtils';
 import events from './events';
 
 const BACKUP_VERSION = 4;
+const MOBILE_BATCH_SIZE = 250;
+const WEB_BATCH_SIZE = 500;
 
-export async function generateBackupData() {
+function getBatchSize() {
+  return Platform.OS === 'web' ? WEB_BATCH_SIZE : MOBILE_BATCH_SIZE;
+}
+
+function rowsToArray(res) {
+  const arr = [];
+  if (!res || !res.rows) return arr;
+  for (let i = 0; i < res.rows.length; i++) {
+    arr.push(res.rows.item(i));
+  }
+  return arr;
+}
+
+async function yieldToUI() {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function createProgressEmitter(onProgress) {
+  let lastPercentage = 0;
+  let lastEmitAt = 0;
+  const startedAt = Date.now();
+
+  return (percentage, message, details = {}, force = false) => {
+    if (!onProgress) return;
+    const clamped = Math.max(lastPercentage, Math.min(100, Math.round(percentage)));
+    lastPercentage = clamped;
+
+    const now = Date.now();
+    if (!force && clamped < 100 && now - lastEmitAt < 60) {
+      return;
+    }
+    lastEmitAt = now;
+
+    const elapsedMs = now - startedAt;
+    const processed = details.processedItems ?? 0;
+    const total = details.totalItems ?? 0;
+    let estimatedRemainingMs = null;
+    if (processed > 0 && total > processed && elapsedMs > 150) {
+      const rate = processed / elapsedMs;
+      if (rate > 0) {
+        estimatedRemainingMs = Math.max(0, Math.round((total - processed) / rate));
+      }
+    } else if (clamped >= 100) {
+      estimatedRemainingMs = 0;
+    }
+
+    onProgress(clamped, message, {
+      ...details,
+      percentage: clamped,
+      elapsedMs,
+      estimatedRemainingMs,
+    });
+  };
+}
+
+export async function getLocalBackupSummary() {
   try {
+    const res = await executeSql('SELECT date, created_at FROM transactions');
+    const rows = rowsToArray(res);
+    const months = {};
+    for (const row of rows) {
+      const period = parseBackupPeriod(row.date || row.created_at);
+      months[period.monthKey] = (months[period.monthKey] || 0) + 1;
+    }
+    return {
+      totalTransactions: rows.length,
+      months,
+    };
+  } catch (e) {
+    console.warn('getLocalBackupSummary failed:', e);
+    return { totalTransactions: 0, months: {} };
+  }
+}
+
+export async function generateBackupData(optionsOrProgress = {}, maybeProgress = null) {
+  const onProgress = typeof optionsOrProgress === 'function' ? optionsOrProgress : maybeProgress;
+  const emitProgress = createProgressEmitter(onProgress);
+
+  try {
+    emitProgress(5, 'Reading categories, sources & budgets...', {
+      phase: 'masters',
+      stepIndex: 1,
+      totalSteps: 4,
+    }, true);
+
     const categories = await getCategories(false);
     const sources = await getSources(false);
     const budgets = await getBudgets();
     const loans = await getLoans();
 
+    emitProgress(20, 'Reading transactions...', {
+      phase: 'transactions',
+      stepIndex: 2,
+      totalSteps: 4,
+    }, true);
+
     // Transactions - direct SQL query to prevent date-parsing exclusions
     let transactions = [];
     try {
       const txRes = await executeSql('SELECT * FROM transactions ORDER BY id ASC');
-      for (let i = 0; i < txRes.rows.length; i++) {
-        transactions.push(txRes.rows.item(i));
-      }
+      transactions = rowsToArray(txRes);
     } catch (e) {
       console.warn('Direct transactions query failed, falling back to getTransactions', e);
       transactions = await getTransactions(1000000, 'Yes');
     }
+
+    emitProgress(45, `Packing ${transactions.length.toLocaleString()} transactions & bills...`, {
+      phase: 'bills_loans',
+      stepIndex: 2,
+      totalSteps: 4,
+      totalItems: transactions.length,
+    }, true);
 
     // Bills - direct SQL query to preserve all recurrence keys and metadata
     let bills = [];
@@ -41,85 +138,63 @@ export async function generateBackupData() {
       const { syncBillStatuses } = require('./bills');
       await syncBillStatuses();
       const billsRes = await executeSql('SELECT * FROM bills ORDER BY id ASC');
-      for (let i = 0; i < billsRes.rows.length; i++) {
-        bills.push(billsRes.rows.item(i));
-      }
+      bills = rowsToArray(billsRes);
     } catch (e) {
       console.warn('Direct bills query failed, falling back to getBills', e);
       bills = await getBills();
     }
 
-    // Loan Payments
     let loanPayments = [];
     try {
-      const res = await executeSql('SELECT * FROM loan_payments');
-      for (let i = 0; i < res.rows.length; i++) {
-        loanPayments.push(res.rows.item(i));
-      }
+      loanPayments = rowsToArray(await executeSql('SELECT * FROM loan_payments'));
     } catch (e) {
       loanPayments = [];
     }
 
-    // Category Budgets
     let categoryBudgets = [];
     try {
-      const res = await executeSql('SELECT * FROM category_budgets');
-      for (let i = 0; i < res.rows.length; i++) {
-        categoryBudgets.push(res.rows.item(i));
-      }
+      categoryBudgets = rowsToArray(await executeSql('SELECT * FROM category_budgets'));
     } catch (e) {
       categoryBudgets = [];
     }
 
-    // Bill Linked Transactions
     let billLinkedTransactions = [];
     try {
-      const res = await executeSql('SELECT * FROM bill_linked_transactions');
-      for (let i = 0; i < res.rows.length; i++) {
-        billLinkedTransactions.push(res.rows.item(i));
-      }
+      billLinkedTransactions = rowsToArray(await executeSql('SELECT * FROM bill_linked_transactions'));
     } catch (e) {
       billLinkedTransactions = [];
     }
 
-    // Bill Deleted Occurrences
     let billDeletedOccurrences = [];
     try {
-      const res = await executeSql('SELECT * FROM bill_deleted_occurrences');
-      for (let i = 0; i < res.rows.length; i++) {
-        billDeletedOccurrences.push(res.rows.item(i));
-      }
+      billDeletedOccurrences = rowsToArray(await executeSql('SELECT * FROM bill_deleted_occurrences'));
     } catch (e) {
       billDeletedOccurrences = [];
     }
 
-    // Credit Cards
+    emitProgress(65, 'Reading credit cards & smart notepads...', {
+      phase: 'cards_notepads',
+      stepIndex: 3,
+      totalSteps: 4,
+    }, true);
+
     let creditCards = [];
     try {
-      const res = await executeSql('SELECT * FROM credit_cards');
-      for (let i = 0; i < res.rows.length; i++) {
-        creditCards.push(res.rows.item(i));
-      }
+      creditCards = rowsToArray(await executeSql('SELECT * FROM credit_cards'));
     } catch (e) {
       creditCards = [];
     }
 
     let creditCardStatements = [];
     try {
-      const res = await executeSql('SELECT * FROM credit_card_statements');
-      for (let i = 0; i < res.rows.length; i++) {
-        creditCardStatements.push(res.rows.item(i));
-      }
+      creditCardStatements = rowsToArray(await executeSql('SELECT * FROM credit_card_statements'));
     } catch (e) {
       creditCardStatements = [];
     }
 
     let creditCardPayments = [];
     try {
-      const res = await executeSql('SELECT * FROM credit_card_payments');
-      for (let i = 0; i < res.rows.length; i++) {
-        creditCardPayments.push(res.rows.item(i));
-      }
+      creditCardPayments = rowsToArray(await executeSql('SELECT * FROM credit_card_payments'));
     } catch (e) {
       creditCardPayments = [];
     }
@@ -129,10 +204,10 @@ export async function generateBackupData() {
       const txToBillId = {};
       for (const link of billLinkedTransactions) {
         if (
-        link.transaction_id != null &&
-        link.bill_id != null &&
-        txToBillId[link.transaction_id] === undefined)
-        {
+          link.transaction_id != null &&
+          link.bill_id != null &&
+          txToBillId[link.transaction_id] === undefined
+        ) {
           txToBillId[link.transaction_id] = link.bill_id;
         }
       }
@@ -145,7 +220,6 @@ export async function generateBackupData() {
       }
     }
 
-    // Notifications
     let notifications = [];
     try {
       notifications = await getNotifications();
@@ -153,7 +227,6 @@ export async function generateBackupData() {
       notifications = [];
     }
 
-    // Auto Backup settings preference
     let autoBackupSettings = null;
     try {
       const { getAutomaticBackupConfig } = require('./automaticBackupService');
@@ -161,24 +234,29 @@ export async function generateBackupData() {
       if (cfg) {
         autoBackupSettings = {
           enabled: cfg.enabled || false,
-          backupTime: cfg.backupTime || '23:00'
+          backupTime: cfg.backupTime || '23:00',
         };
       }
     } catch (e) {
       autoBackupSettings = null;
     }
 
-    // Smart Notepads
     let smartNotepads = [];
     try {
-      const res = await executeSql('SELECT * FROM smart_notepads ORDER BY is_pinned DESC, updated_at DESC');
-      for (let i = 0; i < res.rows.length; i++) {
-        smartNotepads.push(res.rows.item(i));
-      }
+      smartNotepads = rowsToArray(
+        await executeSql('SELECT * FROM smart_notepads ORDER BY is_pinned DESC, updated_at DESC')
+      );
     } catch (e) {
       console.warn('Direct smart_notepads query failed, falling back to empty list', e);
       smartNotepads = [];
     }
+
+    emitProgress(82, 'Serializing backup file...', {
+      phase: 'packing',
+      stepIndex: 4,
+      totalSteps: 4,
+    }, true);
+    await yieldToUI();
 
     const backupData = {
       version: BACKUP_VERSION,
@@ -199,11 +277,19 @@ export async function generateBackupData() {
         credit_card_payments: creditCardPayments,
         notifications,
         auto_backup_settings: autoBackupSettings,
-        smart_notepads: smartNotepads
-      }
+        smart_notepads: smartNotepads,
+      },
     };
 
     const backupJson = JSON.stringify(backupData);
+    emitProgress(100, 'Backup data ready!', {
+      phase: 'done',
+      stepIndex: 4,
+      totalSteps: 4,
+      totalItems: transactions.length,
+      processedItems: transactions.length,
+    }, true);
+
     return { backupJson, backupData };
   } catch (error) {
     console.error('Data generation for backup failed:', error);
@@ -211,13 +297,24 @@ export async function generateBackupData() {
   }
 }
 
-export async function exportBackup() {
+export async function exportBackup(onProgress = null) {
+  const emitProgress = createProgressEmitter(onProgress);
   try {
-    const { backupJson, backupData } = await generateBackupData();
+    const { backupJson, backupData } = await generateBackupData({}, (pct, msg, details) => {
+      // Reserve 90..100% for file write & native share sheet
+      const scaled = Math.min(88, Math.round(pct * 0.88));
+      emitProgress(scaled, msg, details);
+    });
     const fileName = `SpendoraX_Backup_${new Date().toISOString().split('T')[0]}.json`;
 
+    emitProgress(92, 'Writing backup file...', {
+      phase: 'finalizing',
+      stepIndex: 4,
+      totalSteps: 4,
+    }, true);
+    await yieldToUI();
+
     if (Platform.OS === 'web') {
-      // Web Fallback: Create a blob and trigger a download
       const blob = new Blob([backupJson], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -225,12 +322,18 @@ export async function exportBackup() {
       link.download = fileName;
       link.click();
       URL.revokeObjectURL(url);
-      return { success: true, timestamp: backupData.timestamp };
+      emitProgress(100, 'Backup downloaded!', { phase: 'done', stepIndex: 4, totalSteps: 4 }, true);
+      return { success: true, timestamp: backupData.timestamp, fileName };
     }
 
-    // Native Mobile logic
     const fileUri = FileSystem.cacheDirectory + fileName;
     await FileSystem.writeAsStringAsync(fileUri, backupJson);
+
+    emitProgress(97, 'Opening share options...', {
+      phase: 'finalizing',
+      stepIndex: 4,
+      totalSteps: 4,
+    }, true);
 
     if (await Sharing.isAvailableAsync()) {
       await Sharing.shareAsync(fileUri);
@@ -238,7 +341,8 @@ export async function exportBackup() {
       throw new Error('Sharing is not available on this device');
     }
 
-    return { success: true, timestamp: backupData.timestamp };
+    emitProgress(100, 'Backup exported!', { phase: 'done', stepIndex: 4, totalSteps: 4 }, true);
+    return { success: true, timestamp: backupData.timestamp, fileName };
   } catch (error) {
     console.error('Export failed:', error);
     throw error;
@@ -249,7 +353,7 @@ export async function pickBackupFile() {
   try {
     const result = await DocumentPicker.getDocumentAsync({
       type: 'application/json',
-      copyToCacheDirectory: true
+      copyToCacheDirectory: true,
     });
 
     if (result.canceled || !result.assets || result.assets.length === 0) {
@@ -260,7 +364,6 @@ export async function pickBackupFile() {
     let fileContent;
 
     if (Platform.OS === 'web') {
-      // On web, we might get the file directly or need to fetch the URI
       if (asset.file) {
         fileContent = await asset.file.text();
       } else {
@@ -274,20 +377,18 @@ export async function pickBackupFile() {
     const backupData = JSON.parse(fileContent);
 
     const normalizedData = backupData.data || {};
-    const legacyCategoryBudgets = Array.isArray(normalizedData.categoryBudgets) ?
-    normalizedData.categoryBudgets :
-    [];
-    const categoryBudgets = Array.isArray(normalizedData.category_budgets) ?
-    normalizedData.category_budgets :
-    legacyCategoryBudgets;
+    const legacyCategoryBudgets = Array.isArray(normalizedData.categoryBudgets)
+      ? normalizedData.categoryBudgets
+      : [];
+    const categoryBudgets = Array.isArray(normalizedData.category_budgets)
+      ? normalizedData.category_budgets
+      : legacyCategoryBudgets;
 
     if (backupData.data) {
       backupData.data.category_budgets = categoryBudgets;
       backupData.data.categoryBudgets = categoryBudgets;
     }
 
-    // Validation
-    // Validation (Backward Compatible)
     if (!backupData.version) {
       throw new Error('Invalid backup file');
     }
@@ -296,20 +397,17 @@ export async function pickBackupFile() {
       throw new Error('Backup data is missing');
     }
 
-    // -----------------------------
-    // Version 1 (Old backups)
-    // -----------------------------
     if (backupData.version === 1) {
       const requiredKeys = [
-      'transactions',
-      'categories',
-      'sources',
-      'budgets',
-      'bills',
-      'loans',
-      'loan_payments',
-      'notifications'];
-
+        'transactions',
+        'categories',
+        'sources',
+        'budgets',
+        'bills',
+        'loans',
+        'loan_payments',
+        'notifications',
+      ];
 
       for (const key of requiredKeys) {
         if (!Array.isArray(backupData.data[key])) {
@@ -317,8 +415,6 @@ export async function pickBackupFile() {
         }
       }
 
-      // Populate new tables with empty arrays so restore logic
-      // never needs version-specific checks.
       backupData.data.category_budgets ??= [];
       backupData.data.categoryBudgets ??= backupData.data.category_budgets;
       backupData.data.bill_linked_transactions ??= [];
@@ -326,28 +422,26 @@ export async function pickBackupFile() {
       backupData.data.credit_cards ??= [];
       backupData.data.credit_card_statements ??= [];
       backupData.data.credit_card_payments ??= [];
-      backupData.data.notifications ??=
-      backupData.data.notification_settings ?? [];
+      backupData.data.notifications ??= backupData.data.notification_settings ?? [];
       backupData.data.smart_notepads ??= backupData.data.paper_ledgers ?? [];
+      backupData.fileName = asset.name || null;
+      backupData.fileSize = asset.size ?? null;
 
       return backupData;
     }
 
-    // -----------------------------
-    // Version 2, 3, and 4+
-    // -----------------------------
     if (backupData.version >= 2) {
       const requiredKeys = [
-      'transactions',
-      'categories',
-      'sources',
-      'budgets',
-      'category_budgets',
-      'bills',
-      'bill_linked_transactions',
-      'loans',
-      'loan_payments'];
-
+        'transactions',
+        'categories',
+        'sources',
+        'budgets',
+        'category_budgets',
+        'bills',
+        'bill_linked_transactions',
+        'loans',
+        'loan_payments',
+      ];
 
       for (const key of requiredKeys) {
         const legacyKey = key === 'category_budgets' ? 'categoryBudgets' : key;
@@ -357,11 +451,7 @@ export async function pickBackupFile() {
       }
 
       if (backupData.version >= 3) {
-        const newKeys = [
-        'credit_cards',
-        'credit_card_statements',
-        'credit_card_payments'];
-
+        const newKeys = ['credit_cards', 'credit_card_statements', 'credit_card_payments'];
         for (const key of newKeys) {
           if (!Array.isArray(backupData.data[key])) {
             throw new Error(`Missing required data: ${key}`);
@@ -373,13 +463,14 @@ export async function pickBackupFile() {
         backupData.data.credit_card_payments ??= [];
       }
 
-      // Optional tables: safely default to empty arrays
       backupData.data.bill_deleted_occurrences ??= [];
       backupData.data.notifications ??= backupData.data.notification_settings ?? [];
       backupData.data.category_budgets ??= backupData.data.categoryBudgets ?? [];
       backupData.data.categoryBudgets ??= backupData.data.category_budgets ?? [];
       backupData.data.auto_backup_settings ??= null;
       backupData.data.smart_notepads ??= backupData.data.paper_ledgers ?? [];
+      backupData.fileName = asset.name || null;
+      backupData.fileSize = asset.size ?? null;
 
       return backupData;
     }
@@ -392,514 +483,392 @@ export async function pickBackupFile() {
 }
 
 // =======================================================
-// Restore Helpers
+// Restore Helpers & Batch Engine
 // =======================================================
 
-const MOBILE_BATCH_SIZE = 25;
-const WEB_BATCH_SIZE = 100;
-
-function getBatchSize() {
-  return Platform.OS === 'web' ?
-  WEB_BATCH_SIZE :
-  MOBILE_BATCH_SIZE;
+function makeTxDedupKey(type, amount, date, notes, loanId, billId) {
+  return `${type || ''}|${Number(amount ?? 0)}|${date || ''}|${notes || ''}|${loanId || 0}|${billId || 0}`;
 }
 
-async function yieldToUI() {
-  // Web:
-  // Do NOT use InteractionManager here.
-  // React Native Web can leave runAfterInteractions unresolved,
-  // which blocks the restore at "Initializing restore...".
-  if (Platform.OS === 'web') {
-    await new Promise((resolve) => {
-      setTimeout(resolve, 0);
-    });
-    return;
-  }
+function makeBillDedupKey(name, dueDate, parentBillId) {
+  return `${name || ''}|${dueDate || ''}|${parentBillId ?? ''}`;
+}
 
-  // Native:
-  // Give React Native one frame, then wait until current
-  // interactions/animations are completed.
-  await new Promise((resolve) => {
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => {
-        InteractionManager.runAfterInteractions(() => {
-          resolve();
-        });
+async function runStatementChunks(items, prepareStatement, onChunkProgress, chunkSize = getBatchSize()) {
+  if (!Array.isArray(items) || items.length === 0) return;
+
+  for (let i = 0; i < items.length; i += chunkSize) {
+    const slice = items.slice(i, i + chunkSize);
+    const statements = [];
+    const callbacks = [];
+    let skippedInChunk = 0;
+
+    for (const item of slice) {
+      const prepared = prepareStatement(item);
+      if (!prepared) {
+        skippedInChunk += 1;
+        continue;
+      }
+      statements.push({ sql: prepared.sql, params: prepared.params });
+      callbacks.push(prepared.onSuccess || null);
+    }
+
+    if (statements.length > 0) {
+      const results = await executeBatch(statements);
+      for (let k = 0; k < results.length; k++) {
+        if (callbacks[k]) {
+          callbacks[k](results[k]);
+        }
+      }
+    }
+
+    if (onChunkProgress) {
+      onChunkProgress({
+        processedDelta: slice.length,
+        restoredDelta: statements.length,
+        skippedDelta: skippedInChunk,
       });
-    } else {
-      setTimeout(resolve, 0);
-    }
-  });
-}
-async function beginDbTransaction() {
-  try {
-    await executeSql('BEGIN TRANSACTION');
-  } catch (_) {
-
-    // Web/localStorage shim ignores transactions
-  }}
-
-async function commitDbTransaction() {
-  try {
-    await executeSql('COMMIT');
-  } catch (_) {
-
-    // Web/localStorage shim ignores transactions
-  }}
-
-async function rollbackDbTransaction() {
-  try {
-    await executeSql('ROLLBACK');
-  } catch (_) {
-
-    // Web/localStorage shim ignores transactions
-  }}
-
-/**
- * Generic batch processor
- *
- * items           -> array
- * handler(item)   -> async function
- * onChunkDone(n)  -> progress callback
- */
-async function processBatch(items, handler, onChunkDone) {
-  const batchSize = getBatchSize();
-
-  for (let i = 0; i < items.length; i += batchSize) {
-    const chunk = items.slice(i, i + batchSize);
-    await beginDbTransaction();
-    try {
-      for (const item of chunk) {
-        await handler(item);
-      }
-
-      await commitDbTransaction();
-    } catch (err) {
-      await rollbackDbTransaction();
-      throw err;
-    }
-
-    if (onChunkDone) {
-      onChunkDone(chunk.length);
     }
 
     await yieldToUI();
-
-    // Keep UI responsive only on mobile
-    if (Platform.OS !== 'web') {
-      await yieldToUI();
-    }
   }
 }
 
-export async function restoreBackup(backupData, mode = 'replace', onProgress = null) {
-  const BATCH_SIZE = getBatchSize();
+function deduplicateBills(rawBills, rawBillLinkedTxs) {
+  const bestBySlot = new Map();
 
-  let lastPercentage = 0;
-  const safeOnProgress = (percentage, message) => {
-    if (onProgress) {
-      if (percentage > lastPercentage) {
-        lastPercentage = percentage;
-      }
-      onProgress(lastPercentage, message);
+  for (const bill of rawBills) {
+    const key = makeBillDedupKey(bill.name, bill.due_date, bill.parent_bill_id);
+    const current = bestBySlot.get(key);
+    if (!current) {
+      bestBySlot.set(key, bill);
+      continue;
     }
-  };
-
-  // Snapshot original data in-memory for recovery
-  const originalData = {
-    categories: [],
-    sources: [],
-    budgets: [],
-    category_budgets: [],
-    bills: [],
-    bill_linked_transactions: [],
-    bill_deleted_occurrences: [],
-    transactions: [],
-    loans: [],
-    loan_payments: [],
-    credit_cards: [],
-    credit_card_statements: [],
-    credit_card_payments: [],
-    smart_notepads: []
-  };
-
-  try {
-    const cats = await executeSql('SELECT * FROM categories');
-    for (let i = 0; i < cats.rows.length; i++) originalData.categories.push(cats.rows.item(i));
-
-    const srcs = await executeSql('SELECT * FROM sources');
-    for (let i = 0; i < srcs.rows.length; i++) originalData.sources.push(srcs.rows.item(i));
-
-    const bdgts = await executeSql('SELECT * FROM budgets');
-    for (let i = 0; i < bdgts.rows.length; i++) originalData.budgets.push(bdgts.rows.item(i));
-
-    try {
-      const cb = await executeSql('SELECT * FROM category_budgets');
-      for (let i = 0; i < cb.rows.length; i++) originalData.category_budgets.push(cb.rows.item(i));
-    } catch (e) {}
-
-    const bls = await executeSql('SELECT * FROM bills');
-    for (let i = 0; i < bls.rows.length; i++) originalData.bills.push(bls.rows.item(i));
-
-    try {
-      const blt = await executeSql('SELECT * FROM bill_linked_transactions');
-      for (let i = 0; i < blt.rows.length; i++) originalData.bill_linked_transactions.push(blt.rows.item(i));
-    } catch (e) {}
-
-    try {
-      const bdo = await executeSql('SELECT * FROM bill_deleted_occurrences');
-      for (let i = 0; i < bdo.rows.length; i++) originalData.bill_deleted_occurrences.push(bdo.rows.item(i));
-    } catch (e) {}
-
-    const txs = await executeSql('SELECT * FROM transactions');
-    for (let i = 0; i < txs.rows.length; i++) originalData.transactions.push(txs.rows.item(i));
-
-    // Snapshot loans (if table exists)
-    try {
-      const lns = await executeSql('SELECT * FROM loans');
-      for (let i = 0; i < lns.rows.length; i++) originalData.loans.push(lns.rows.item(i));
-    } catch (e) {
-      // ignore if loans table missing
+    const score = (b) => (b.is_paid ? 2 : 0) + (b.linked_transaction_id ? 1 : 0);
+    if (score(bill) > score(current) || (score(bill) === score(current) && bill.id > current.id)) {
+      bestBySlot.set(key, bill);
     }
-    // Snapshot loan payments (if table exists)
-    try {
-      const lps = await executeSql('SELECT * FROM loan_payments');
-      for (let i = 0; i < lps.rows.length; i++) originalData.loan_payments.push(lps.rows.item(i));
-    } catch (e) {
-      // ignore if table missing
-    }
-    // Snapshot credit cards (if table exists)
-    try {
-      const ccs = await executeSql('SELECT * FROM credit_cards');
-      for (let i = 0; i < ccs.rows.length; i++) originalData.credit_cards.push(ccs.rows.item(i));
-    } catch (e) {
-      // ignore if table missing
-    }
-    // Snapshot credit card statements (if table exists)
-    try {
-      const ccs = await executeSql('SELECT * FROM credit_card_statements');
-      for (let i = 0; i < ccs.rows.length; i++) originalData.credit_card_statements.push(ccs.rows.item(i));
-    } catch (e) {
-      // ignore if table missing
-    }
-    // Snapshot credit card payments (if table exists)
-    try {
-      const ccp = await executeSql('SELECT * FROM credit_card_payments');
-      for (let i = 0; i < ccp.rows.length; i++) originalData.credit_card_payments.push(ccp.rows.item(i));
-    } catch (e) {
-      // ignore if table missing
-    }
-    // Snapshot smart notepads (if table exists)
-    try {
-      const sns = await executeSql('SELECT * FROM smart_notepads');
-      for (let i = 0; i < sns.rows.length; i++) originalData.smart_notepads.push(sns.rows.item(i));
-    } catch (e) {
-      // ignore if table missing
-    }
-  } catch (snapshotErr) {
-    console.error('Failed to snapshot original database:', snapshotErr);
   }
 
-  const rollback = async () => {
-    console.log('Initiating database rollback...');
-    safeOnProgress(lastPercentage, 'Restoring original database...');
-    try {
-      await clearAllTables();
+  const winnerSet = new Set(Array.from(bestBySlot.values()).map((b) => b.id));
+  const discardedToWinner = {};
+  for (const bill of rawBills) {
+    if (winnerSet.has(bill.id)) continue;
+    const key = makeBillDedupKey(bill.name, bill.due_date, bill.parent_bill_id);
+    const winner = bestBySlot.get(key);
+    if (winner) discardedToWinner[bill.id] = winner.id;
+  }
 
-      // Restore categories
-      for (const cat of originalData.categories) {
-        await executeSql(
-          `INSERT INTO categories (id, name, type, icon, color, is_active, created_at) VALUES (?,?,?,?,?,?,?)`,
-          [cat.id, cat.name, cat.type, cat.icon, cat.color, cat.is_active, cat.created_at]
-        );
-      }
+  const seenPairs = new Set();
+  const fixedLinkedTxs = rawBillLinkedTxs
+    .map((item) => ({
+      ...item,
+      bill_id: discardedToWinner[item.bill_id] !== undefined
+        ? discardedToWinner[item.bill_id]
+        : item.bill_id,
+    }))
+    .filter((item) => {
+      const k = `${item.bill_id}|${item.transaction_id}`;
+      if (seenPairs.has(k)) return false;
+      seenPairs.add(k);
+      return true;
+    });
 
-      // Restore sources
-      for (const src of originalData.sources) {
-        await executeSql(
-          `INSERT INTO sources (id, name, type, initial_balance, is_active, icon, color) VALUES (?,?,?,?,?,?,?)`,
-          [src.id, src.name, src.type, src.initial_balance, src.is_active, src.icon, src.color]
-        );
-      }
-
-      // Restore bills
-      for (const bill of originalData.bills) {
-        await executeSql(
-          `INSERT INTO bills (
-            id, name, amount, due_date, status, is_recurring, recurrence_type, recurrence_interval,
-            recurrence_end_date, category_id, source_id, reminder_days_before, last_reminded_at,
-            auto_pay, notes, attachment_url, linked_transaction_id, paid_at, is_paid,
-            parent_bill_id, recurrence_occurrence_key, recurrence_effective_date,
-            created_at, updated_at, deleted_at
-          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-            bill.id, bill.name, bill.amount, bill.due_date, bill.status, bill.is_recurring ? 1 : 0,
-            bill.recurrence_type, bill.recurrence_interval, bill.recurrence_end_date,
-            bill.category_id, bill.source_id, bill.reminder_days_before, bill.last_reminded_at,
-            bill.auto_pay ? 1 : 0, bill.notes, bill.attachment_url, bill.linked_transaction_id,
-            bill.paid_at, bill.is_paid ? 1 : 0,
-            bill.parent_bill_id || null,
-            bill.recurrence_occurrence_key || null,
-            bill.recurrence_effective_date || null,
-            bill.created_at, bill.updated_at, bill.deleted_at || null
-          ]
-        );
-      }
-
-      // Restore transactions
-      for (const tx of originalData.transactions) {
-        await executeSql(
-          `INSERT INTO transactions (
-            id, type, amount, category_id, source_id, date, notes, bill_id,
-            transfer_group_id, direction, loan_id, loan_payment_type,
-            principal_component, interest_component, outstanding_after_payment,
-            linked_date, is_counted, created_at
-          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-            tx.id, tx.type, tx.amount, tx.category_id, tx.source_id, tx.date, tx.notes, tx.bill_id,
-            tx.transfer_group_id || null, tx.direction || null,
-            tx.loan_id || null, tx.loan_payment_type || null,
-            tx.principal_component != null ? tx.principal_component : null,
-            tx.interest_component != null ? tx.interest_component : null,
-            tx.outstanding_after_payment != null ? tx.outstanding_after_payment : null,
-            tx.linked_date || null,
-            tx.is_counted !== undefined ? tx.is_counted : 1,
-            tx.created_at
-          ]
-        );
-      }
-
-      // Restore budgets
-      for (const budget of originalData.budgets) {
-        await executeSql(
-          `INSERT INTO budgets (id, category_id, monthly_limit, month) VALUES (?,?,?,?)`,
-          [budget.id, budget.category_id, budget.monthly_limit, budget.month]
-        );
-      }
-
-      // Restore category_budgets
-      for (const cb of originalData.category_budgets) {
-        try {
-          await executeSql(
-            `INSERT INTO category_budgets (id, category_id, amount, month, year, created_at, updated_at) VALUES (?,?,?,?,?,?,?)`,
-            [cb.id, cb.category_id, cb.amount, cb.month, cb.year, cb.created_at, cb.updated_at]
-          );
-        } catch (e) {
-          console.warn('Failed to restore category budget during rollback', cb.id, e);
-        }
-      }
-
-      // Restore loans
-      for (const loan of originalData.loans) {
-        try {
-          await executeSql(
-            `INSERT INTO loans (
-              id, loan_name, loan_type, lender, loan_direction, principal_amount, original_principal_amount,
-              interest_rate, loan_start_date, loan_end_date, tenure_months, emi_amount, emi_day,
-              outstanding_amount, principal_paid, interest_paid, total_paid, total_prepayment,
-              remaining_months, status, notes, transaction_id, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-            [
-              loan.id, loan.loan_name, loan.loan_type, loan.lender, loan.loan_direction || 'BORROWED',
-              loan.principal_amount, loan.original_principal_amount ?? loan.principal_amount ?? 0,
-              loan.interest_rate, loan.loan_start_date, loan.loan_end_date, loan.tenure_months,
-              loan.emi_amount, loan.emi_day, loan.outstanding_amount, loan.principal_paid,
-              loan.interest_paid, loan.total_paid, loan.total_prepayment || 0, loan.remaining_months,
-              loan.status, loan.notes, loan.transaction_id || null,
-              loan.created_at, loan.updated_at
-            ]
-          );
-        } catch (e) {
-          console.warn('Failed to restore loan during rollback', loan.id, e);
-        }
-      }
-
-      // Restore loan payments
-      for (const p of originalData.loan_payments) {
-        try {
-          await executeSql(
-            `INSERT INTO loan_payments (id, loan_id, payment_date, payment_amount, principal_component, interest_component, remaining_balance, payment_type, payment_source_id, payment_category_id, transaction_id, remarks, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-            [p.id, p.loan_id, p.payment_date, p.payment_amount, p.principal_component, p.interest_component, p.remaining_balance, p.payment_type, p.payment_source_id, p.payment_category_id || null, p.transaction_id, p.remarks, p.created_at]
-          );
-        } catch (e) {
-          console.warn('Failed to restore loan payment during rollback', p.id, e);
-        }
-      }
-
-      // Restore bill_deleted_occurrences
-      if (originalData.bill_deleted_occurrences && originalData.bill_deleted_occurrences.length > 0) {
-        for (const occ of originalData.bill_deleted_occurrences) {
-          try {
-            await executeSql(
-              `INSERT INTO bill_deleted_occurrences (id, parent_bill_id, recurrence_occurrence_key, deleted_at) VALUES (?,?,?,?)`,
-              [occ.id, occ.parent_bill_id, occ.recurrence_occurrence_key, occ.deleted_at]
-            );
-          } catch (e) {
-            console.warn('Failed to restore deleted occurrence during rollback', occ.id, e);
-          }
-        }
-      }
-
-      // Restore bill_linked_transactions
-      if (originalData.bill_linked_transactions && originalData.bill_linked_transactions.length > 0) {
-        for (const blt of originalData.bill_linked_transactions) {
-          try {
-            await executeSql(
-              `INSERT INTO bill_linked_transactions (id, bill_id, transaction_id, linked_at) VALUES (?,?,?,?)`,
-              [blt.id, blt.bill_id, blt.transaction_id, blt.linked_at]
-            );
-          } catch (e) {
-            console.warn('Failed to restore bill linked transaction during rollback', blt.id, e);
-          }
-        }
-      }
-
-      // Restore credit cards
-      for (const card of originalData.credit_cards) {
-        try {
-          await executeSql(
-            `INSERT INTO credit_cards (
-              id, name, bank, last4, network, credit_limit, outstanding, available_limit,
-              statement_day, due_after_days, minimum_due_percent, interest_rate_percent,
-              currency, color, notes, status, source_id, payment_bill_id, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-            [
-              card.id,
-              card.name,
-              card.bank,
-              card.last4,
-              card.network,
-              card.credit_limit,
-              card.outstanding,
-              card.available_limit,
-              card.statement_day,
-              card.due_after_days,
-              card.minimum_due_percent,
-              card.interest_rate_percent || 0,
-              card.currency,
-              card.color,
-              card.notes,
-              card.status,
-              card.source_id,
-              card.payment_bill_id || null,
-              card.created_at,
-              card.updated_at
-            ]
-          );
-        } catch (e) {
-          console.warn('Failed to restore credit card during rollback', card.id, e);
-        }
-      }
-
-      // Restore credit card statements
-      for (const stmt of originalData.credit_card_statements) {
-        try {
-          await executeSql(
-            `INSERT INTO credit_card_statements (id, card_id, bill_id, statement_start, statement_end, statement_date, due_date, opening_balance, purchases, refunds, fees, interest, payments, closing_balance, minimum_due, is_generated, generated_at, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-            [
-              stmt.id,
-              stmt.card_id,
-              stmt.bill_id || null,
-              stmt.statement_start,
-              stmt.statement_end,
-              stmt.statement_date,
-              stmt.due_date,
-              stmt.opening_balance,
-              stmt.purchases,
-              stmt.refunds,
-              stmt.fees,
-              stmt.interest,
-              stmt.payments,
-              stmt.closing_balance,
-              stmt.minimum_due,
-              stmt.is_generated !== undefined ? stmt.is_generated : 1,
-              stmt.generated_at || null,
-              stmt.status,
-              stmt.created_at
-            ]
-          );
-        } catch (e) {
-          console.warn('Failed to restore credit card statement during rollback', stmt.id, e);
-        }
-      }
-
-      // Restore credit card payments
-      for (const payment of originalData.credit_card_payments) {
-        try {
-          await executeSql(
-            `INSERT INTO credit_card_payments (id, card_id, statement_id, bank_transaction_id, card_transaction_id, amount, payment_date, source_id, notes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-            [
-              payment.id,
-              payment.card_id,
-              payment.statement_id,
-              payment.bank_transaction_id,
-              payment.card_transaction_id,
-              payment.amount,
-              payment.payment_date,
-              payment.source_id,
-              payment.notes,
-              payment.created_at
-            ]
-          );
-        } catch (e) {
-          console.warn('Failed to restore credit card payment during rollback', payment.id, e);
-        }
-      }
-
-      // Restore smart notepads
-      for (const sn of originalData.smart_notepads) {
-        try {
-          await executeSql(
-            `INSERT OR REPLACE INTO smart_notepads (id, title, data, total_income, total_expense, net_total, is_pinned, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            [
-              sn.id,
-              sn.title,
-              sn.data,
-              sn.total_income,
-              sn.total_expense,
-              sn.net_total,
-              sn.is_pinned,
-              sn.created_at,
-              sn.updated_at
-            ]
-          );
-        } catch (e) {
-          console.warn('Failed to restore smart notepad during rollback', sn.id, e);
-        }
-      }
-
-      // Restore notification settings on rollback
-      // Only restore preferences, then reschedule
-      try {
-        const { rescheduleAll: reSchedule, syncBillNotifications } = require('./notificationService');
-        // Notifications table is not cleared by clearAllTables
-        // so we don't need to re-insert, just reschedule
-        await reSchedule();
-        await syncBillNotifications();
-      } catch (e) {
-        console.warn('Failed to reschedule notifications during rollback', e);
-      }
-
-      console.log('Database rollback completed.');
-      safeOnProgress(lastPercentage, 'Rollback completed.');
-    } catch (rollbackErr) {
-      console.error('Database rollback failed critically:', rollbackErr);
-    }
+  return {
+    dedupedBills: Array.from(bestBySlot.values()),
+    dedupedBillLinkedTxs: fixedLinkedTxs,
+    discardedToWinner,
   };
+}
+
+async function safeQueryRows(sql, params = []) {
+  try {
+    return rowsToArray(await executeSql(sql, params));
+  } catch (e) {
+    return [];
+  }
+}
+
+async function captureReplaceSnapshot() {
+  return {
+    categories: await safeQueryRows('SELECT * FROM categories'),
+    sources: await safeQueryRows('SELECT * FROM sources'),
+    budgets: await safeQueryRows('SELECT * FROM budgets'),
+    category_budgets: await safeQueryRows('SELECT * FROM category_budgets'),
+    bills: await safeQueryRows('SELECT * FROM bills'),
+    bill_linked_transactions: await safeQueryRows('SELECT * FROM bill_linked_transactions'),
+    bill_deleted_occurrences: await safeQueryRows('SELECT * FROM bill_deleted_occurrences'),
+    transactions: await safeQueryRows('SELECT * FROM transactions'),
+    loans: await safeQueryRows('SELECT * FROM loans'),
+    loan_payments: await safeQueryRows('SELECT * FROM loan_payments'),
+    credit_cards: await safeQueryRows('SELECT * FROM credit_cards'),
+    credit_card_statements: await safeQueryRows('SELECT * FROM credit_card_statements'),
+    credit_card_payments: await safeQueryRows('SELECT * FROM credit_card_payments'),
+    smart_notepads: await safeQueryRows('SELECT * FROM smart_notepads'),
+  };
+}
+
+async function captureMergeMaxIds() {
+  const tables = [
+    'categories',
+    'sources',
+    'budgets',
+    'category_budgets',
+    'bills',
+    'bill_linked_transactions',
+    'bill_deleted_occurrences',
+    'transactions',
+    'loans',
+    'loan_payments',
+    'credit_cards',
+    'credit_card_statements',
+    'credit_card_payments',
+    'smart_notepads',
+  ];
+  const maxIds = {};
+  for (const table of tables) {
+    const rows = await safeQueryRows(`SELECT id FROM ${table}`);
+    let maxId = 0;
+    for (const r of rows) {
+      const n = Number(r.id) || 0;
+      if (n > maxId) maxId = n;
+    }
+    maxIds[table] = maxId;
+  }
+  return maxIds;
+}
+
+async function restoreReplaceSnapshot(originalData, emitProgress) {
+  emitProgress(95, 'Restoring previous database...', { phase: 'rollback' }, true);
+  await clearAllTables();
+
+  await runStatementChunks(
+    originalData.categories,
+    (cat) => ({
+      sql: 'INSERT INTO categories (id, name, type, icon, color, is_active, created_at) VALUES (?,?,?,?,?,?,?)',
+      params: [cat.id, cat.name, cat.type, cat.icon, cat.color, cat.is_active, cat.created_at],
+    })
+  );
+  await runStatementChunks(
+    originalData.sources,
+    (src) => ({
+      sql: 'INSERT INTO sources (id, name, type, initial_balance, is_active, icon, color) VALUES (?,?,?,?,?,?,?)',
+      params: [src.id, src.name, src.type, src.initial_balance, src.is_active, src.icon, src.color],
+    })
+  );
+  await runStatementChunks(
+    originalData.bills,
+    (bill) => ({
+      sql: `INSERT INTO bills (
+        id, name, amount, due_date, status, is_recurring, recurrence_type, recurrence_interval,
+        recurrence_end_date, category_id, source_id, reminder_days_before, last_reminded_at,
+        auto_pay, notes, attachment_url, linked_transaction_id, paid_at, is_paid,
+        parent_bill_id, recurrence_occurrence_key, recurrence_effective_date,
+        created_at, updated_at, deleted_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      params: [
+        bill.id, bill.name, bill.amount, bill.due_date, bill.status, bill.is_recurring ? 1 : 0,
+        bill.recurrence_type, bill.recurrence_interval, bill.recurrence_end_date,
+        bill.category_id, bill.source_id, bill.reminder_days_before, bill.last_reminded_at,
+        bill.auto_pay ? 1 : 0, bill.notes, bill.attachment_url, bill.linked_transaction_id,
+        bill.paid_at, bill.is_paid ? 1 : 0, bill.parent_bill_id || null,
+        bill.recurrence_occurrence_key || null, bill.recurrence_effective_date || null,
+        bill.created_at, bill.updated_at, bill.deleted_at || null,
+      ],
+    })
+  );
+  await runStatementChunks(
+    originalData.transactions,
+    (tx) => ({
+      sql: `INSERT INTO transactions (
+        id, type, amount, category_id, source_id, date, notes, bill_id,
+        transfer_group_id, direction, loan_id, loan_payment_type,
+        principal_component, interest_component, outstanding_after_payment,
+        linked_date, is_counted, created_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      params: [
+        tx.id, tx.type, tx.amount, tx.category_id, tx.source_id, tx.date, tx.notes, tx.bill_id,
+        tx.transfer_group_id || null, tx.direction || null, tx.loan_id || null, tx.loan_payment_type || null,
+        tx.principal_component ?? null, tx.interest_component ?? null, tx.outstanding_after_payment ?? null,
+        tx.linked_date || null, tx.is_counted !== undefined ? tx.is_counted : 1, tx.created_at,
+      ],
+    })
+  );
+  await runStatementChunks(
+    originalData.budgets,
+    (b) => ({
+      sql: 'INSERT INTO budgets (id, category_id, monthly_limit, month) VALUES (?,?,?,?)',
+      params: [b.id, b.category_id, b.monthly_limit, b.month],
+    })
+  );
+  await runStatementChunks(
+    originalData.category_budgets,
+    (cb) => ({
+      sql: 'INSERT INTO category_budgets (id, category_id, amount, month, year, created_at, updated_at) VALUES (?,?,?,?,?,?,?)',
+      params: [cb.id, cb.category_id, cb.amount, cb.month, cb.year, cb.created_at, cb.updated_at],
+    })
+  );
+  await runStatementChunks(
+    originalData.loans,
+    (loan) => ({
+      sql: `INSERT INTO loans (
+        id, loan_name, loan_type, lender, loan_direction, principal_amount, original_principal_amount,
+        interest_rate, loan_start_date, loan_end_date, tenure_months, emi_amount, emi_day,
+        outstanding_amount, principal_paid, interest_paid, total_paid, total_prepayment,
+        remaining_months, status, notes, transaction_id, created_at, updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      params: [
+        loan.id, loan.loan_name, loan.loan_type, loan.lender, loan.loan_direction || 'BORROWED',
+        loan.principal_amount, loan.original_principal_amount ?? loan.principal_amount ?? 0,
+        loan.interest_rate, loan.loan_start_date, loan.loan_end_date, loan.tenure_months,
+        loan.emi_amount, loan.emi_day, loan.outstanding_amount, loan.principal_paid,
+        loan.interest_paid, loan.total_paid, loan.total_prepayment || 0, loan.remaining_months,
+        loan.status, loan.notes, loan.transaction_id || null, loan.created_at, loan.updated_at,
+      ],
+    })
+  );
+  await runStatementChunks(
+    originalData.loan_payments,
+    (p) => ({
+      sql: `INSERT INTO loan_payments (
+        id, loan_id, payment_date, payment_amount, principal_component, interest_component,
+        remaining_balance, payment_type, payment_source_id, payment_category_id, transaction_id, remarks, created_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      params: [
+        p.id, p.loan_id, p.payment_date, p.payment_amount, p.principal_component, p.interest_component,
+        p.remaining_balance, p.payment_type, p.payment_source_id, p.payment_category_id || null,
+        p.transaction_id, p.remarks, p.created_at,
+      ],
+    })
+  );
+  await runStatementChunks(
+    originalData.bill_deleted_occurrences,
+    (occ) => ({
+      sql: 'INSERT INTO bill_deleted_occurrences (id, parent_bill_id, recurrence_occurrence_key, deleted_at) VALUES (?,?,?,?)',
+      params: [occ.id, occ.parent_bill_id, occ.recurrence_occurrence_key, occ.deleted_at],
+    })
+  );
+  await runStatementChunks(
+    originalData.bill_linked_transactions,
+    (blt) => ({
+      sql: 'INSERT INTO bill_linked_transactions (id, bill_id, transaction_id, linked_at) VALUES (?,?,?,?)',
+      params: [blt.id, blt.bill_id, blt.transaction_id, blt.linked_at],
+    })
+  );
+  await runStatementChunks(
+    originalData.credit_cards,
+    (card) => ({
+      sql: `INSERT INTO credit_cards (
+        id, name, bank, last4, network, credit_limit, outstanding, available_limit,
+        statement_day, due_after_days, minimum_due_percent, interest_rate_percent,
+        currency, color, notes, status, source_id, payment_bill_id, created_at, updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      params: [
+        card.id, card.name, card.bank, card.last4, card.network, card.credit_limit,
+        card.outstanding, card.available_limit, card.statement_day, card.due_after_days,
+        card.minimum_due_percent, card.interest_rate_percent || 0, card.currency, card.color,
+        card.notes, card.status, card.source_id, card.payment_bill_id || null, card.created_at, card.updated_at,
+      ],
+    })
+  );
+  await runStatementChunks(
+    originalData.credit_card_statements,
+    (stmt) => ({
+      sql: `INSERT INTO credit_card_statements (
+        id, card_id, bill_id, statement_start, statement_end, statement_date, due_date,
+        opening_balance, purchases, refunds, fees, interest, payments, closing_balance,
+        minimum_due, is_generated, generated_at, status, created_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      params: [
+        stmt.id, stmt.card_id, stmt.bill_id || null, stmt.statement_start, stmt.statement_end,
+        stmt.statement_date, stmt.due_date, stmt.opening_balance, stmt.purchases, stmt.refunds,
+        stmt.fees, stmt.interest, stmt.payments, stmt.closing_balance, stmt.minimum_due,
+        stmt.is_generated !== undefined ? stmt.is_generated : 1, stmt.generated_at || null,
+        stmt.status, stmt.created_at,
+      ],
+    })
+  );
+  await runStatementChunks(
+    originalData.credit_card_payments,
+    (payment) => ({
+      sql: `INSERT INTO credit_card_payments (
+        id, card_id, statement_id, bank_transaction_id, card_transaction_id,
+        amount, payment_date, source_id, notes, created_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      params: [
+        payment.id, payment.card_id, payment.statement_id, payment.bank_transaction_id,
+        payment.card_transaction_id, payment.amount, payment.payment_date, payment.source_id,
+        payment.notes, payment.created_at,
+      ],
+    })
+  );
+  await runStatementChunks(
+    originalData.smart_notepads,
+    (sn) => ({
+      sql: `INSERT OR REPLACE INTO smart_notepads (
+        id, title, data, total_income, total_expense, net_total, is_pinned, created_at, updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,?)`,
+      params: [
+        sn.id, sn.title, sn.data, sn.total_income, sn.total_expense, sn.net_total,
+        sn.is_pinned, sn.created_at, sn.updated_at,
+      ],
+    })
+  );
+}
+
+async function rollbackMergeByMaxIds(maxIds, emitProgress) {
+  emitProgress(95, 'Undoing partial merge...', { phase: 'rollback' }, true);
+  const stmts = [];
+  for (const [table, maxId] of Object.entries(maxIds)) {
+    stmts.push({ sql: `DELETE FROM ${table} WHERE id > ?`, params: [maxId] });
+  }
+  await executeBatch(stmts);
+}
+
+export async function restoreBackup(backupData, modeOrOptions = 'replace', onProgress = null) {
+  const isStringMode = typeof modeOrOptions === 'string';
+  const mode = isStringMode ? modeOrOptions : (modeOrOptions?.mode || 'merge');
+  const selection = isStringMode ? null : (modeOrOptions?.selection || null);
+
+  const emitProgress = createProgressEmitter(onProgress);
+  const startTime = Date.now();
+
+  const effectiveBackup =
+    selection && selection.scope === 'custom'
+      ? sliceBackupForRestore(backupData, selection)
+      : backupData;
+
+  let replaceSnapshot = null;
+  let mergeMaxIds = null;
+
+  if (mode === 'replace') {
+    replaceSnapshot = await captureReplaceSnapshot();
+  } else {
+    mergeMaxIds = await captureMergeMaxIds();
+  }
 
   try {
-    safeOnProgress(0, 'Initializing restore...');
-    console.log('Prabu mode', mode);
+    emitProgress(1, 'Preparing restore...', {
+      phase: 'preparing',
+      stepIndex: 1,
+      totalSteps: 4,
+      processedItems: 0,
+      totalItems: 0,
+      counts: { restored: 0, skipped: 0 },
+    }, true);
     await yieldToUI();
-    console.log('Prabu yieldToUI Done');
 
     if (mode === 'replace') {
-      safeOnProgress(0, 'Clearing database...');
+      emitProgress(3, 'Clearing existing database...', {
+        phase: 'preparing',
+        stepIndex: 1,
+        totalSteps: 4,
+      }, true);
       await clearAllTables();
       await yieldToUI();
-      console.log('Prabu replace done');
     }
 
+    const rawData = effectiveBackup?.data || {};
     const {
       categories = [],
       sources = [],
@@ -916,10 +885,10 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
       credit_card_statements = [],
       credit_card_payments = [],
       notifications = [],
-      notification_settings = [], // Backward compatibility
+      notification_settings = [],
       smart_notepads = [],
-      paper_ledgers = [] // Legacy compatibility
-    } = backupData.data || {};
+      paper_ledgers = [],
+    } = rawData;
 
     const restoredSmartNotepads =
       Array.isArray(smart_notepads) && smart_notepads.length > 0
@@ -927,214 +896,242 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
         : (Array.isArray(paper_ledgers) ? paper_ledgers : []);
 
     const restoredCategoryBudgets =
-    Array.isArray(category_budgets) && category_budgets.length > 0 ?
-    category_budgets :
-    categoryBudgets;
+      Array.isArray(category_budgets) && category_budgets.length > 0
+        ? category_budgets
+        : categoryBudgets;
 
-    // Support old backups
     const restoredNotifications =
-    notifications.length > 0 ?
-    notifications :
-    notification_settings;
-
-    // ---------------------------------------------------------------
-    // PRE-RESTORE DEDUPLICATION
-    // A corrupted backup may contain two bill rows for the same logical slot:
-    // same name + due_date + parent_bill_id. One is the "orphan" (overdue,
-    // no linked_transaction_id) and the other is the correct one (paid, linked).
-    // We keep the best bill per slot and re-point bill_linked_transactions that
-    // reference a discarded bill id onto the winner.
-    // ---------------------------------------------------------------
-    const deduplicateBills = (rawBills, rawBillLinkedTxs) => {
-      const bestBySlot = new Map();
-
-      for (const bill of rawBills) {
-        const key = `${bill.name}|${bill.due_date}|${bill.parent_bill_id ?? ''}`;
-        const current = bestBySlot.get(key);
-        if (!current) {
-          bestBySlot.set(key, bill);
-          continue;
-        }
-        // Prefer paid bill with a linked transaction; tiebreak by higher id
-        const score = (b) => (b.is_paid ? 2 : 0) + (b.linked_transaction_id ? 1 : 0);
-        if (score(bill) > score(current) || score(bill) === score(current) && bill.id > current.id) {
-          bestBySlot.set(key, bill);
-        }
-      }
-
-      const winnerSet = new Set(Array.from(bestBySlot.values()).map((b) => b.id));
-      const discardedToWinner = {};
-      for (const bill of rawBills) {
-        if (winnerSet.has(bill.id)) continue;
-        const key = `${bill.name}|${bill.due_date}|${bill.parent_bill_id ?? ''}`;
-        const winner = bestBySlot.get(key);
-        if (winner) discardedToWinner[bill.id] = winner.id;
-      }
-
-      // Re-point bill_linked_transactions whose bill_id was discarded, then dedup pairs
-      const seenPairs = new Set();
-      const fixedLinkedTxs = rawBillLinkedTxs.
-      map((item) => ({
-        ...item,
-        bill_id: discardedToWinner[item.bill_id] !== undefined ?
-        discardedToWinner[item.bill_id] :
-        item.bill_id
-      })).
-      filter((item) => {
-        const k = `${item.bill_id}|${item.transaction_id}`;
-        if (seenPairs.has(k)) return false;
-        seenPairs.add(k);
-        return true;
-      });
-
-      console.log(
-        `Bill dedup: ${rawBills.length} → ${bestBySlot.size} bills, ` +
-        `${rawBillLinkedTxs.length} → ${fixedLinkedTxs.length} bill_linked_transactions`
-      );
-
-      return {
-        dedupedBills: Array.from(bestBySlot.values()),
-        dedupedBillLinkedTxs: fixedLinkedTxs,
-        discardedToWinner
-      };
-    };
+      notifications.length > 0 ? notifications : notification_settings;
 
     const { dedupedBills, dedupedBillLinkedTxs, discardedToWinner } =
-    deduplicateBills(bills, bill_linked_transactions);
+      deduplicateBills(bills, bill_linked_transactions);
 
     const cleanBills = dedupedBills;
     const cleanBillLinkedTxs = dedupedBillLinkedTxs;
-
     const billsWithLinkedTx = cleanBills.filter((b) => b.linked_transaction_id);
-    const totalItems =
-    categories.length +
-    sources.length +
-    cleanBills.length +
-    transactions.length +
-    budgets.length +
-    billsWithLinkedTx.length +
-    loans.length +
-    loan_payments.length +
-    restoredCategoryBudgets.length +
-    cleanBillLinkedTxs.length +
-    credit_cards.length +
-    credit_card_statements.length +
-    credit_card_payments.length +
-    restoredNotifications.length +
-    restoredSmartNotepads.length;
-    let processedItems = 0;
 
-    const updateProgress = (completedInChunk, stepMessage) => {
-      processedItems += completedInChunk;
-      if (totalItems > 0) {
-        const percentage = Math.min(99, Math.round(processedItems / totalItems * 100));
-        safeOnProgress(percentage, `${stepMessage} (${processedItems}/${totalItems})`);
-      }
+    const totalItems =
+      categories.length +
+      sources.length +
+      cleanBills.length +
+      transactions.length +
+      budgets.length +
+      billsWithLinkedTx.length +
+      loans.length +
+      loan_payments.length +
+      restoredCategoryBudgets.length +
+      cleanBillLinkedTxs.length +
+      credit_cards.length +
+      credit_card_statements.length +
+      credit_card_payments.length +
+      restoredSmartNotepads.length;
+
+    let processedItems = 0;
+    let restoredCount = 0;
+    let skippedCount = 0;
+
+    const emitStepProgress = (delta, stepMessage, phase, stepIndex, force = false) => {
+      processedItems += delta.processedDelta || 0;
+      restoredCount += delta.restoredDelta || 0;
+      skippedCount += delta.skippedDelta || 0;
+      const pct = totalItems > 0
+        ? Math.min(93, Math.max(4, Math.round(4 + (processedItems / totalItems) * 89)))
+        : 90;
+      emitProgress(
+        pct,
+        `${stepMessage} (${processedItems.toLocaleString()}/${totalItems.toLocaleString()})`,
+        {
+          phase,
+          stepIndex,
+          totalSteps: 4,
+          processedItems,
+          totalItems,
+          counts: { restored: restoredCount, skipped: skippedCount },
+        },
+        force
+      );
     };
+
+    // Pre-load merge lookup indexes in memory once (eliminates 18,000+ per-row SELECTs!)
+    const existingCats = new Map();
+    const existingSrcs = new Map();
+    const existingCards = new Map();
+    const existingBills = new Map();
+    const existingLoansByBase = new Map();
+    const existingTxs = new Map();
+    const existingTxBillById = new Map();
+    const existingStmts = new Map();
+    const existingCcPays = new Set();
+    const existingLoanPays = new Set();
+    const existingBudgets = new Set();
+    const existingCatBudgets = new Set();
+    const existingBillLinks = new Set();
+    const existingDeletedOccs = new Set();
+    const existingNotepads = new Set();
+
+    if (mode === 'merge') {
+      emitProgress(4, 'Indexing existing records for fast merge...', {
+        phase: 'indexing',
+        stepIndex: 1,
+        totalSteps: 4,
+        processedItems: 0,
+        totalItems,
+        counts: { restored: 0, skipped: 0 },
+      }, true);
+
+      for (const c of await safeQueryRows('SELECT id, name, type FROM categories')) {
+        existingCats.set(`${c.name}|${c.type}`, c.id);
+      }
+      for (const s of await safeQueryRows('SELECT id, name FROM sources')) {
+        existingSrcs.set(s.name, s.id);
+      }
+      for (const card of await safeQueryRows('SELECT id, name, last4, bank FROM credit_cards')) {
+        existingCards.set(`${card.name}|${card.last4 ?? ''}|${card.bank ?? ''}`, card.id);
+      }
+      for (const b of await safeQueryRows('SELECT id, name, due_date, parent_bill_id FROM bills')) {
+        existingBills.set(makeBillDedupKey(b.name, b.due_date, b.parent_bill_id), b.id);
+      }
+      for (const l of await safeQueryRows('SELECT id, loan_name, lender, loan_start_date, loan_direction, principal_amount, original_principal_amount, transaction_id FROM loans')) {
+        const key = `${l.loan_name}|${l.lender}|${l.loan_start_date}`;
+        if (!existingLoansByBase.has(key)) existingLoansByBase.set(key, []);
+        existingLoansByBase.get(key).push(l);
+      }
+      for (const tx of await safeQueryRows('SELECT id, type, amount, date, notes, loan_id, bill_id FROM transactions')) {
+        const key = makeTxDedupKey(tx.type, tx.amount, tx.date, tx.notes, tx.loan_id, tx.bill_id);
+        if (!existingTxs.has(key)) existingTxs.set(key, tx.id);
+        existingTxBillById.set(tx.id, tx.bill_id ?? null);
+      }
+      for (const st of await safeQueryRows('SELECT id, card_id, statement_date FROM credit_card_statements')) {
+        existingStmts.set(`${st.card_id}|${st.statement_date}`, st.id);
+      }
+      for (const cp of await safeQueryRows('SELECT card_id, payment_date, amount FROM credit_card_payments')) {
+        existingCcPays.add(`${cp.card_id}|${cp.payment_date}|${Number(cp.amount)}`);
+      }
+      for (const lp of await safeQueryRows('SELECT loan_id, payment_date, payment_amount, payment_type FROM loan_payments')) {
+        existingLoanPays.add(`${lp.loan_id}|${lp.payment_date}|${Number(lp.payment_amount)}|${lp.payment_type}`);
+      }
+      for (const bg of await safeQueryRows('SELECT category_id, month FROM budgets')) {
+        existingBudgets.add(`${bg.category_id ?? ''}|${bg.month}`);
+      }
+      for (const cb of await safeQueryRows('SELECT category_id, month, year FROM category_budgets')) {
+        existingCatBudgets.add(`${cb.category_id}|${cb.month}|${cb.year}`);
+      }
+      for (const bl of await safeQueryRows('SELECT bill_id, transaction_id FROM bill_linked_transactions')) {
+        existingBillLinks.add(`${bl.bill_id}|${bl.transaction_id}`);
+      }
+      for (const occ of await safeQueryRows('SELECT parent_bill_id, recurrence_occurrence_key FROM bill_deleted_occurrences')) {
+        existingDeletedOccs.add(`${occ.parent_bill_id}|${occ.recurrence_occurrence_key}`);
+      }
+      for (const sn of await safeQueryRows('SELECT title FROM smart_notepads')) {
+        existingNotepads.add((sn.title || '').trim());
+      }
+    }
 
     const categoryMap = {};
     const sourceMap = {};
     const billMap = {};
     const transactionMap = {};
     const loanMap = {};
+    const cardMap = {};
+    const statementMap = {};
+
+    const backupTxById = new Map();
+    for (const tx of transactions) {
+      backupTxById.set(tx.id, tx);
+    }
+
+    const resolveTxIdAcrossPasses = (backupTxId) => {
+      if (!backupTxId) return null;
+      if (transactionMap[backupTxId]) return transactionMap[backupTxId];
+      if (mode === 'merge') {
+        const bTx = backupTxById.get(backupTxId);
+        if (bTx) {
+          const mappedLoanId = bTx.loan_id ? (loanMap[bTx.loan_id] || 0) : 0;
+          const mappedBillId = bTx.bill_id
+            ? (billMap[discardedToWinner[bTx.bill_id] ?? bTx.bill_id] || 0)
+            : 0;
+          const k = makeTxDedupKey(bTx.type, bTx.amount, bTx.date, bTx.notes, mappedLoanId, mappedBillId);
+          return existingTxs.get(k) || null;
+        }
+      }
+      return null;
+    };
 
     // 1. Categories
-    await processBatch(
+    await runStatementChunks(
       categories,
-      async (cat) => {
-        if (mode === 'merge') {
-          const existing = await executeSql(
-            `SELECT id FROM categories WHERE name = ? AND type = ?`,
-            [cat.name, cat.type]
-          );
-
-          if (existing.rows.length > 0) {
-            categoryMap[cat.id] = existing.rows.item(0).id;
-            return;
-          }
+      (cat) => {
+        const dedupKey = `${cat.name}|${cat.type}`;
+        if (mode === 'merge' && existingCats.has(dedupKey)) {
+          categoryMap[cat.id] = existingCats.get(dedupKey);
+          return null;
         }
-
         const now = cat.created_at || new Date().toISOString();
-        const res = await executeSql(
-          `INSERT INTO categories (name, type, icon, color, is_active, created_at) VALUES (?,?,?,?,?,?)`,
-          [
+        return {
+          sql: 'INSERT INTO categories (name, type, icon, color, is_active, created_at) VALUES (?,?,?,?,?,?)',
+          params: [
             cat.name,
             cat.type,
             cat.icon || null,
             cat.color || null,
             cat.is_active !== undefined ? (cat.is_active ? 1 : 0) : 1,
-            now
-          ]
-        );
-        categoryMap[cat.id] = res.insertId;
+            now,
+          ],
+          onSuccess: (res) => {
+            categoryMap[cat.id] = res.insertId;
+            existingCats.set(dedupKey, res.insertId);
+          },
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing categories...');
-      }
+      (delta) => emitStepProgress(delta, 'Restoring categories...', 'masters', 2)
     );
 
     // 2. Sources
-    await processBatch(
+    await runStatementChunks(
       sources,
-      async (src) => {
-        if (mode === 'merge') {
-          const existing = await executeSql(
-            `SELECT id FROM sources WHERE name = ?`,
-            [src.name]
-          );
-
-          if (existing.rows.length > 0) {
-            sourceMap[src.id] = existing.rows.item(0).id;
-            return;
-          }
+      (src) => {
+        if (mode === 'merge' && existingSrcs.has(src.name)) {
+          sourceMap[src.id] = existingSrcs.get(src.name);
+          return null;
         }
-
-        const res = await executeSql(
-          `INSERT INTO sources (name, type, initial_balance, is_active, icon, color) VALUES (?,?,?,?,?,?)`,
-          [
+        return {
+          sql: 'INSERT INTO sources (name, type, initial_balance, is_active, icon, color) VALUES (?,?,?,?,?,?)',
+          params: [
             src.name,
             src.type || null,
             src.initial_balance ?? 0,
             src.is_active !== undefined ? (src.is_active ? 1 : 0) : 1,
             src.icon || null,
-            src.color || null
-          ]
-        );
-        sourceMap[src.id] = res.insertId;
+            src.color || null,
+          ],
+          onSuccess: (res) => {
+            sourceMap[src.id] = res.insertId;
+            existingSrcs.set(src.name, res.insertId);
+          },
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing sources...');
-      }
+      (delta) => emitStepProgress(delta, 'Restoring sources...', 'masters', 2)
     );
 
     // 3. Credit Cards
-    const cardMap = {};
-    const statementMap = {};
-    await processBatch(
+    await runStatementChunks(
       credit_cards,
-      async (card) => {
-        const mappedSourceId = card.source_id ? sourceMap[card.source_id] || null : null;
-
-        if (mode === 'merge') {
-          const existing = await executeSql(
-            `SELECT id FROM credit_cards WHERE name = ? AND last4 = ? AND bank = ? LIMIT 1`,
-            [card.name, card.last4, card.bank]
-          );
-          if (existing.rows.length > 0) {
-            cardMap[card.id] = existing.rows.item(0).id;
-            return;
-          }
+      (card) => {
+        const dedupKey = `${card.name}|${card.last4 ?? ''}|${card.bank ?? ''}`;
+        if (mode === 'merge' && existingCards.has(dedupKey)) {
+          cardMap[card.id] = existingCards.get(dedupKey);
+          return null;
         }
-
+        const mappedSourceId = card.source_id ? (sourceMap[card.source_id] || null) : null;
         const now = card.created_at || new Date().toISOString();
         const updatedAt = card.updated_at || new Date().toISOString();
-        const res = await executeSql(
-          `INSERT INTO credit_cards (
+        return {
+          sql: `INSERT INTO credit_cards (
             name, bank, last4, network, credit_limit, outstanding,
             available_limit, statement_day, due_after_days, minimum_due_percent,
             interest_rate_percent, currency, color, notes, status, source_id, created_at, updated_at
           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
+          params: [
             card.name,
             card.bank,
             card.last4,
@@ -1152,742 +1149,488 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
             card.status,
             mappedSourceId,
             now,
-            updatedAt
-          ]
-        );
-        cardMap[card.id] = res.insertId;
+            updatedAt,
+          ],
+          onSuccess: (res) => {
+            cardMap[card.id] = res.insertId;
+            existingCards.set(dedupKey, res.insertId);
+          },
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing credit cards...');
-      }
+      (delta) => emitStepProgress(delta, 'Restoring credit cards...', 'masters', 2)
     );
 
-    // 4. Bills
-    // CRITICAL FIX: Use direct SQL INSERT instead of createBill().
-    // createBill() calls backfillBillOccurrences() for any recurring template
-    // (is_recurring=1, no parent_bill_id), which auto-generates ALL child bill
-    // rows up to today. The restore then also inserts those same child rows
-    // explicitly from the backup array — doubling every child bill.
-    // Direct INSERT bypasses all side-effect logic, exactly like loans do.
-    //
-    // linked_transaction_id is always set to NULL here — transactions haven't
-    // been restored yet so backup IDs are meaningless at this point.
-    // Step 6 re-links correctly after transactionMap is fully populated.
-    //
-    // Bills are sorted so parent (is_recurring=1) rows come first, ensuring
-    // parent_bill_id foreign keys resolve correctly during merge checks.
-    const sortedBills = [...cleanBills].sort((a, b) => {
-      if (!a.parent_bill_id && b.parent_bill_id) return -1;
-      if (a.parent_bill_id && !b.parent_bill_id) return 1;
-      return (a.id || 0) - (b.id || 0);
-    });
+    // 4. Bills (two passes: root/template bills first, then child occurrence bills)
+    const rootBills = cleanBills.filter((b) => !b.parent_bill_id).sort((a, b) => (a.id || 0) - (b.id || 0));
+    const childBills = cleanBills.filter((b) => !!b.parent_bill_id).sort((a, b) => (a.id || 0) - (b.id || 0));
 
-    await processBatch(
-      sortedBills,
-      async (bill) => {
-        if (mode === 'merge') {
-          // Match on name + due_date + parent_bill_id to uniquely identify a bill slot.
-          // parent_bill_id distinguishes child occurrences from each other and from
-          // the template, preventing false merges across different recurring series.
-          let parentBillIdQuery = bill.parent_bill_id ?
-            billMap[bill.parent_bill_id] || bill.parent_bill_id :
-            null;
-          
-          let existing;
-          if (parentBillIdQuery) {
-            existing = await executeSql(
-              `SELECT id FROM bills
-               WHERE name = ?
-                 AND due_date = ?
-                 AND parent_bill_id = ?
-               LIMIT 1`,
-              [bill.name, bill.due_date, parentBillIdQuery]
-            );
-          } else {
-            existing = await executeSql(
-              `SELECT id FROM bills
-               WHERE name = ?
-                 AND due_date = ?
-                 AND parent_bill_id IS NULL
-               LIMIT 1`,
-              [bill.name, bill.due_date]
-            );
-          }
+    const buildBillStatement = (bill) => {
+      const resolvedParentBackupId = bill.parent_bill_id
+        ? (discardedToWinner[bill.parent_bill_id] ?? bill.parent_bill_id)
+        : null;
+      const mappedParentId = resolvedParentBackupId
+        ? (billMap[resolvedParentBackupId] || resolvedParentBackupId)
+        : null;
+      const dedupKey = makeBillDedupKey(bill.name, bill.due_date, mappedParentId);
 
-          if (existing.rows.length > 0) {
-            billMap[bill.id] = existing.rows.item(0).id;
-            // Clear stale linked_transaction_id so step 6 can set the
-            // correctly remapped value without leaving a dangling old ID.
-            await executeSql(
-              `UPDATE bills SET linked_transaction_id = NULL, updated_at = ? WHERE id = ?`,
-              [new Date().toISOString(), existing.rows.item(0).id]
-            );
-            return;
-          }
-        }
-
-        // Direct INSERT — no side effects, no backfill, no duplicate children.
-        const now = new Date().toISOString();
-        const res = await executeSql(
-          `INSERT INTO bills (
-            name, amount, due_date, status,
-            is_recurring, recurrence_type, recurrence_interval, recurrence_end_date,
-            category_id, source_id, reminder_days_before, last_reminded_at,
-            auto_pay, notes, attachment_url,
-            linked_transaction_id, paid_at, is_paid,
-            parent_bill_id, recurrence_occurrence_key, recurrence_effective_date,
-            created_at, updated_at, deleted_at
-          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-            bill.name,
-            bill.amount,
-            bill.due_date,
-            bill.status,
-            bill.is_recurring ? 1 : 0,
-            bill.recurrence_type ? String(bill.recurrence_type).toUpperCase() : null,
-            1, // Hardcode recurrence_interval to 1
-            bill.recurrence_end_date || null,
-            categoryMap[bill.category_id] || null,
-            sourceMap[bill.source_id] || null,
-            bill.reminder_days_before ?? 2,
-            bill.last_reminded_at || null,
-            bill.auto_pay ? 1 : 0,
-            bill.notes || null,
-            bill.attachment_url || null,
-            null, // linked_transaction_id — set in step 6
-            bill.paid_at || null,
-            bill.is_paid ? 1 : 0,
-            bill.parent_bill_id ?
-              (billMap[discardedToWinner[bill.parent_bill_id] !== undefined ? discardedToWinner[bill.parent_bill_id] : bill.parent_bill_id] || null) :
-              null,
-            bill.recurrence_occurrence_key || null,
-            bill.recurrence_effective_date || null,
-            bill.created_at || now,
-            bill.updated_at || now,
-            bill.deleted_at || null
-          ]
-        );
-
-        billMap[bill.id] = res.insertId;
-      },
-      (count) => {
-        updateProgress(count, 'Importing bills...');
+      if (mode === 'merge' && existingBills.has(dedupKey)) {
+        billMap[bill.id] = existingBills.get(dedupKey);
+        return null;
       }
+
+      const now = new Date().toISOString();
+      return {
+        sql: `INSERT INTO bills (
+          name, amount, due_date, status,
+          is_recurring, recurrence_type, recurrence_interval, recurrence_end_date,
+          category_id, source_id, reminder_days_before, last_reminded_at,
+          auto_pay, notes, attachment_url,
+          linked_transaction_id, paid_at, is_paid,
+          parent_bill_id, recurrence_occurrence_key, recurrence_effective_date,
+          created_at, updated_at, deleted_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        params: [
+          bill.name,
+          bill.amount,
+          bill.due_date,
+          bill.status,
+          bill.is_recurring ? 1 : 0,
+          bill.recurrence_type ? String(bill.recurrence_type).toUpperCase() : null,
+          1,
+          bill.recurrence_end_date || null,
+          categoryMap[bill.category_id] || null,
+          sourceMap[bill.source_id] || null,
+          bill.reminder_days_before ?? 2,
+          bill.last_reminded_at || null,
+          bill.auto_pay ? 1 : 0,
+          bill.notes || null,
+          bill.attachment_url || null,
+          null,
+          bill.paid_at || null,
+          bill.is_paid ? 1 : 0,
+          bill.parent_bill_id ? (billMap[resolvedParentBackupId] || null) : null,
+          bill.recurrence_occurrence_key || null,
+          bill.recurrence_effective_date || null,
+          bill.created_at || now,
+          bill.updated_at || now,
+          bill.deleted_at || null,
+        ],
+        onSuccess: (res) => {
+          billMap[bill.id] = res.insertId;
+          existingBills.set(dedupKey, res.insertId);
+        },
+      };
+    };
+
+    await runStatementChunks(
+      rootBills,
+      buildBillStatement,
+      (delta) => emitStepProgress(delta, 'Restoring bill templates...', 'masters', 2)
+    );
+    await runStatementChunks(
+      childBills,
+      buildBillStatement,
+      (delta) => emitStepProgress(delta, 'Restoring bills...', 'masters', 2)
     );
 
-    // 4b. Reconnect credit_cards.payment_bill_id to remapped recurring template bills
+    // 4b. Reconnect credit_cards.payment_bill_id
+    const ccBillUpdateStmts = [];
     for (const card of credit_cards) {
       if (!card.payment_bill_id) continue;
       const newCardId = cardMap[card.id];
-      const newBillId = billMap[card.payment_bill_id];
+      const newBillId = billMap[discardedToWinner[card.payment_bill_id] ?? card.payment_bill_id];
       if (!newCardId || !newBillId) continue;
-      try {
-        await executeSql(
-          `UPDATE credit_cards SET payment_bill_id = ? WHERE id = ?`,
-          [newBillId, newCardId]
-        );
-      } catch (e) {
-        console.warn(`Failed to link payment_bill_id for credit card ${card.id}`, e);
-      }
+      ccBillUpdateStmts.push({
+        sql: 'UPDATE credit_cards SET payment_bill_id = ? WHERE id = ?',
+        params: [newBillId, newCardId],
+      });
+    }
+    if (ccBillUpdateStmts.length > 0) {
+      await executeBatch(ccBillUpdateStmts);
     }
 
     // 4c. Loans
-    const sortedLoans = [...loans].sort(
-      (a, b) =>
-      new Date(a.loan_start_date) -
-      new Date(b.loan_start_date)
-    );
-    await processBatch(
+    const sortedLoans = [...loans].sort((a, b) => new Date(a.loan_start_date) - new Date(b.loan_start_date));
+    await runStatementChunks(
       sortedLoans,
-      async (loan) => {
-        if (mode === 'merge') {
-          const existingRes = await executeSql(
-            `SELECT id, loan_direction, principal_amount, original_principal_amount
-              FROM loans
-              WHERE loan_name = ?
-                AND lender = ?
-                AND loan_start_date = ?`,
-            [
-              loan.loan_name,
-              loan.lender,
-              loan.loan_start_date
-            ]
-          );
-
-          let existing;
+      (loan) => {
+        const baseKey = `${loan.loan_name}|${loan.lender}|${loan.loan_start_date}`;
+        if (mode === 'merge' && existingLoansByBase.has(baseKey)) {
           const targetDir = loan.loan_direction || 'BORROWED';
           const targetOrigPrincipal = Number(loan.original_principal_amount ?? loan.principal_amount ?? 0);
-          for(let i = 0; i < existingRes.rows.length; i++) {
-             const row = existingRes.rows.item(i);
-             const rowDir = row.loan_direction || 'BORROWED';
-             const rowOrigPrincipal = Number(row.original_principal_amount ?? row.principal_amount ?? 0);
-             if (rowDir === targetDir && (rowOrigPrincipal === targetOrigPrincipal || Number(row.principal_amount) === Number(loan.principal_amount))) {
-                existing = { rows: { length: 1, item: () => row } };
-                break;
-             }
-          }
-          if (!existing) existing = { rows: { length: 0 } };
-
-          if (existing.rows.length > 0) {
-            loanMap[loan.id] = existing.rows.item(0).id;
-            return;
+          const match = existingLoansByBase.get(baseKey).find((row) => {
+            const rowDir = row.loan_direction || 'BORROWED';
+            const rowOrig = Number(row.original_principal_amount ?? row.principal_amount ?? 0);
+            return (
+              rowDir === targetDir &&
+              (rowOrig === targetOrigPrincipal || Number(row.principal_amount) === Number(loan.principal_amount))
+            );
+          });
+          if (match) {
+            loanMap[loan.id] = match.id;
+            return null;
           }
         }
 
-        // Direct INSERT instead of createLoan() to avoid auto-creating
-        // a duplicate transaction (transactions are restored separately)
-        const res = await executeSql(
-          `INSERT INTO loans (
-                loan_name, loan_type, lender, loan_direction,
-                principal_amount, original_principal_amount, interest_rate, loan_start_date, loan_end_date,
-                tenure_months, emi_amount, emi_day, outstanding_amount,
-                principal_paid, interest_paid, total_paid, total_prepayment,
-                remaining_months, status, notes, created_at, updated_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-            loan.loan_name, loan.loan_type, loan.lender,
+        return {
+          sql: `INSERT INTO loans (
+            loan_name, loan_type, lender, loan_direction,
+            principal_amount, original_principal_amount, interest_rate, loan_start_date, loan_end_date,
+            tenure_months, emi_amount, emi_day, outstanding_amount,
+            principal_paid, interest_paid, total_paid, total_prepayment,
+            remaining_months, status, notes, created_at, updated_at
+          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          params: [
+            loan.loan_name,
+            loan.loan_type,
+            loan.lender,
             loan.loan_direction || 'BORROWED',
             loan.principal_amount,
             loan.original_principal_amount ?? loan.principal_amount ?? 0,
             loan.interest_rate,
-            loan.loan_start_date, loan.loan_end_date,
-            loan.tenure_months, loan.emi_amount, loan.emi_day,
-            loan.outstanding_amount, loan.principal_paid,
-            loan.interest_paid, loan.total_paid,
-            loan.total_prepayment || 0, loan.remaining_months,
-            loan.status || 'Active', loan.notes,
+            loan.loan_start_date,
+            loan.loan_end_date,
+            loan.tenure_months,
+            loan.emi_amount,
+            loan.emi_day,
+            loan.outstanding_amount,
+            loan.principal_paid,
+            loan.interest_paid,
+            loan.total_paid,
+            loan.total_prepayment || 0,
+            loan.remaining_months,
+            loan.status || 'Active',
+            loan.notes,
             loan.created_at || new Date().toISOString(),
-            loan.updated_at || new Date().toISOString()
-          ]
-        );
-
-        loanMap[loan.id] = res.insertId;
+            loan.updated_at || new Date().toISOString(),
+          ],
+          onSuccess: (res) => {
+            loanMap[loan.id] = res.insertId;
+            if (!existingLoansByBase.has(baseKey)) existingLoansByBase.set(baseKey, []);
+            existingLoansByBase.get(baseKey).push({
+              id: res.insertId,
+              loan_name: loan.loan_name,
+              lender: loan.lender,
+              loan_start_date: loan.loan_start_date,
+              loan_direction: loan.loan_direction || 'BORROWED',
+              principal_amount: loan.principal_amount,
+              original_principal_amount: loan.original_principal_amount ?? loan.principal_amount ?? 0,
+            });
+          },
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing loans...');
-      }
+      (delta) => emitStepProgress(delta, 'Restoring loans...', 'masters', 2)
     );
 
-    // 5. Transactions
-    const sortedTransactions = [...transactions].sort(
-      (a, b) => new Date(a.date) - new Date(b.date)
-    );
-    await processBatch(
+    // 5. Transactions (fast batched inserts with O(1) duplicate map)
+    const sortedTransactions = [...transactions].sort((a, b) => new Date(a.date) - new Date(b.date));
+    await runStatementChunks(
       sortedTransactions,
-      async (tx) => {
-        // Merge mode duplicate detection
-        if (mode === 'merge') {
-          // FIX: Include bill_id in the duplicate check. Bills like recurring deposits
-          // share the same amount, date, and notes across months but belong to different
-          // bill instances. Without bill_id, all those transactions collapse into one
-          // restored row, leaving every other bill unlinked (the "duplicate unlinked bill"
-          // symptom). bill_id is remapped via billMap before comparison.
-          const mappedBillId = tx.bill_id ? billMap[tx.bill_id] || null : null;
-          const existingRes = await executeSql(
-            `SELECT id, notes, loan_id, bill_id
-              FROM transactions
-              WHERE type = ?
-              AND amount = ?
-              AND date = ?`,
-            [
-            tx.type,
-            tx.amount,
-            tx.date]
-          );
+      (tx) => {
+        const resolvedBackupBillId = tx.bill_id ? (discardedToWinner[tx.bill_id] ?? tx.bill_id) : null;
+        const mappedBillId = resolvedBackupBillId ? (billMap[resolvedBackupBillId] || null) : null;
+        const mappedLoanId = tx.loan_id ? (loanMap[tx.loan_id] || null) : null;
+        const txDate = tx.date || new Date().toISOString();
+        const dedupKey = makeTxDedupKey(tx.type, tx.amount, txDate, tx.notes, mappedLoanId, mappedBillId);
 
-          let existing;
-          const targetNotes = tx.notes || '';
-          const targetLoan = tx.loan_id ? loanMap[tx.loan_id] || 0 : 0;
-          const targetBill = mappedBillId || 0;
-
-          for(let i = 0; i < existingRes.rows.length; i++) {
-             const row = existingRes.rows.item(i);
-             const rowNotes = row.notes || '';
-             const rowLoan = row.loan_id || 0;
-             const rowBill = row.bill_id || 0;
-
-             if (rowNotes === targetNotes && rowLoan === targetLoan && rowBill === targetBill) {
-                 existing = { rows: { length: 1, item: () => row } };
-                 break;
-             }
-          }
-          if (!existing) existing = { rows: { length: 0 } };
-
-          if (existing.rows.length > 0) {
-            transactionMap[tx.id] = existing.rows.item(0).id;
-            return;
-          }
+        if (mode === 'merge' && existingTxs.has(dedupKey)) {
+          transactionMap[tx.id] = existingTxs.get(dedupKey);
+          return null;
         }
 
         const mappedCategoryId = categoryMap[tx.category_id] || null;
         const mappedSourceId = sourceMap[tx.source_id] || null;
-        const mappedBillId = tx.bill_id ? billMap[tx.bill_id] || null : null;
-        const mappedLoanId = tx.loan_id ? loanMap[tx.loan_id] || null : null;
         const isCounted = tx.is_counted !== undefined ? (tx.is_counted ? 1 : 0) : 1;
         const createdAt = tx.created_at || new Date().toISOString();
 
-        try {
-          const res = await executeSql(
-            `INSERT INTO transactions (
-              type, amount, category_id, source_id, date, notes, bill_id,
-              transfer_group_id, direction, loan_id, loan_payment_type,
-              principal_component, interest_component, outstanding_after_payment,
-              linked_date, is_counted, created_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-            [
-              tx.type,
-              tx.amount,
-              mappedCategoryId,
-              mappedSourceId,
-              tx.date || new Date().toISOString(),
-              tx.notes || null,
-              mappedBillId,
-              tx.transfer_group_id || null,
-              tx.direction || null,
-              mappedLoanId,
-              tx.loan_payment_type || null,
-              tx.principal_component != null ? tx.principal_component : null,
-              tx.interest_component != null ? tx.interest_component : null,
-              tx.outstanding_after_payment != null ? tx.outstanding_after_payment : null,
-              tx.linked_date || null,
-              isCounted,
-              createdAt
-            ]
-          );
-          transactionMap[tx.id] = res.insertId;
-        } catch (e) {
-          console.error(`[Restore] FAILED tx: ${tx.notes}`, e);
-        }
+        return {
+          sql: `INSERT INTO transactions (
+            type, amount, category_id, source_id, date, notes, bill_id,
+            transfer_group_id, direction, loan_id, loan_payment_type,
+            principal_component, interest_component, outstanding_after_payment,
+            linked_date, is_counted, created_at
+          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          params: [
+            tx.type,
+            tx.amount,
+            mappedCategoryId,
+            mappedSourceId,
+            txDate,
+            tx.notes || null,
+            mappedBillId,
+            tx.transfer_group_id || null,
+            tx.direction || null,
+            mappedLoanId,
+            tx.loan_payment_type || null,
+            tx.principal_component ?? null,
+            tx.interest_component ?? null,
+            tx.outstanding_after_payment ?? null,
+            tx.linked_date || null,
+            isCounted,
+            createdAt,
+          ],
+          onSuccess: (res) => {
+            transactionMap[tx.id] = res.insertId;
+            existingTxs.set(dedupKey, res.insertId);
+            existingTxBillById.set(res.insertId, mappedBillId);
+          },
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing transactions...');
-      }
+      (delta) => emitStepProgress(delta, 'Importing transactions...', 'transactions', 3)
     );
 
     // 5b. Link restored transaction_id back to loans
+    const loanLinkStmts = [];
     for (const loan of loans) {
       if (!loan.transaction_id) continue;
       const newLoanId = loanMap[loan.id];
-      const newTxId = transactionMap[loan.transaction_id];
+      const newTxId = resolveTxIdAcrossPasses(loan.transaction_id);
       if (!newLoanId || !newTxId) continue;
-      try {
-        await executeSql(
-          `UPDATE loans SET transaction_id = ? WHERE id = ?`,
-          [newTxId, newLoanId]
-        );
-      } catch (e) {
-        console.warn(`Failed to link transaction_id for loan ${loan.id}`, e);
-      }
+      loanLinkStmts.push({
+        sql: 'UPDATE loans SET transaction_id = ? WHERE id = ?',
+        params: [newTxId, newLoanId],
+      });
+    }
+    if (loanLinkStmts.length > 0) {
+      await executeBatch(loanLinkStmts);
     }
 
     // 6. Update Bills with linked transactions
-    // Direct SQL UPDATE — avoids updateBill()'s backfillBillOccurrences side effect.
-    await processBatch(
+    await runStatementChunks(
       billsWithLinkedTx,
-      async (bill) => {
+      (bill) => {
         const newBillId = billMap[bill.id];
-        const newTransactionId = transactionMap[bill.linked_transaction_id];
-
-        if (!newBillId || !newTransactionId) {
-          return;
-        }
-
-        await executeSql(
-          `UPDATE bills SET linked_transaction_id = ?, updated_at = ? WHERE id = ?`,
-          [newTransactionId, new Date().toISOString(), newBillId]
-        );
+        const newTransactionId = resolveTxIdAcrossPasses(bill.linked_transaction_id);
+        if (!newBillId || !newTransactionId) return null;
+        return {
+          sql: 'UPDATE bills SET linked_transaction_id = ?, updated_at = ? WHERE id = ?',
+          params: [newTransactionId, new Date().toISOString(), newBillId],
+        };
       },
-      (count) => {
-        updateProgress(count, 'Updating bills with linked transactions...');
-      }
+      (delta) => emitStepProgress(delta, 'Linking bill payments...', 'bills_loans', 3)
     );
 
     // 7. Credit card statements
-    await processBatch(
+    await runStatementChunks(
       credit_card_statements || [],
-      async (statement) => {
+      (statement) => {
         const newCardId = cardMap[statement.card_id];
-        if (!newCardId) return;
-
-        if (mode === 'merge') {
-          const existing = await executeSql(
-            `SELECT id FROM credit_card_statements WHERE card_id = ? AND statement_date = ? LIMIT 1`,
-            [newCardId, statement.statement_date]
-          );
-          if (existing.rows.length > 0) return;
+        if (!newCardId) return null;
+        const dedupKey = `${newCardId}|${statement.statement_date}`;
+        if (mode === 'merge' && existingStmts.has(dedupKey)) {
+          statementMap[statement.id] = existingStmts.get(dedupKey);
+          return null;
         }
-
         const targetBillId = statement.bill_id
-          ? (discardedToWinner[statement.bill_id] !== undefined ? discardedToWinner[statement.bill_id] : statement.bill_id)
+          ? (discardedToWinner[statement.bill_id] ?? statement.bill_id)
           : null;
         const mappedBillId = targetBillId ? (billMap[targetBillId] || null) : null;
 
-        const insertRes = await executeSql(
-          `INSERT INTO credit_card_statements (
+        return {
+          sql: `INSERT INTO credit_card_statements (
             card_id, bill_id, statement_start, statement_end, statement_date, due_date,
             opening_balance, purchases, refunds, fees, interest, payments,
             closing_balance, minimum_due, is_generated, generated_at, status, created_at
           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-          newCardId,
-          mappedBillId,
-          statement.statement_start,
-          statement.statement_end,
-          statement.statement_date,
-          statement.due_date,
-          statement.opening_balance,
-          statement.purchases,
-          statement.refunds,
-          statement.fees,
-          statement.interest,
-          statement.payments,
-          statement.closing_balance,
-          statement.minimum_due,
-          statement.is_generated !== undefined ? statement.is_generated : 1,
-          statement.generated_at || null,
-          statement.status,
-          statement.created_at || new Date().toISOString()]
-
-        );
-        statementMap[statement.id] = insertRes.insertId;
+          params: [
+            newCardId,
+            mappedBillId,
+            statement.statement_start,
+            statement.statement_end,
+            statement.statement_date,
+            statement.due_date,
+            statement.opening_balance,
+            statement.purchases,
+            statement.refunds,
+            statement.fees,
+            statement.interest,
+            statement.payments,
+            statement.closing_balance,
+            statement.minimum_due,
+            statement.is_generated !== undefined ? statement.is_generated : 1,
+            statement.generated_at || null,
+            statement.status,
+            statement.created_at || new Date().toISOString(),
+          ],
+          onSuccess: (res) => {
+            statementMap[statement.id] = res.insertId;
+            existingStmts.set(dedupKey, res.insertId);
+          },
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing credit card statements...');
-      }
+      (delta) => emitStepProgress(delta, 'Importing card statements...', 'cards', 3)
     );
 
     // 8. Credit card payments
-    await processBatch(
+    await runStatementChunks(
       credit_card_payments || [],
-      async (payment) => {
+      (payment) => {
         const newCardId = cardMap[payment.card_id];
-        if (!newCardId) return;
+        if (!newCardId) return null;
+        const dedupKey = `${newCardId}|${payment.payment_date}|${Number(payment.amount)}`;
+        if (mode === 'merge' && existingCcPays.has(dedupKey)) return null;
 
-        const newBankTransactionId = payment.bank_transaction_id ?
-        transactionMap[payment.bank_transaction_id] || null :
-        null;
-        const newCardTransactionId = payment.card_transaction_id ?
-        transactionMap[payment.card_transaction_id] || null :
-        null;
+        const newBankTransactionId = resolveTxIdAcrossPasses(payment.bank_transaction_id);
+        const newCardTransactionId = resolveTxIdAcrossPasses(payment.card_transaction_id);
 
-        if (mode === 'merge') {
-          const existing = await executeSql(
-            `SELECT id FROM credit_card_payments WHERE card_id = ? AND payment_date = ? AND amount = ? LIMIT 1`,
-            [newCardId, payment.payment_date, payment.amount]
-          );
-          if (existing.rows.length > 0) return;
-        }
-
-        await executeSql(
-          `INSERT INTO credit_card_payments (
+        return {
+          sql: `INSERT INTO credit_card_payments (
             card_id, statement_id, bank_transaction_id, card_transaction_id, amount, payment_date,
             source_id, notes, created_at
           ) VALUES (?,?,?,?,?,?,?,?,?)`,
-          [
-          newCardId,
-          payment.statement_id ? statementMap?.[payment.statement_id] || null : null,
-          newBankTransactionId,
-          newCardTransactionId,
-          payment.amount,
-          payment.payment_date,
-          payment.source_id ? sourceMap[payment.source_id] || null : null,
-          payment.notes,
-          payment.created_at || new Date().toISOString()]
-
-        );
+          params: [
+            newCardId,
+            payment.statement_id ? (statementMap[payment.statement_id] || null) : null,
+            newBankTransactionId,
+            newCardTransactionId,
+            payment.amount,
+            payment.payment_date,
+            payment.source_id ? (sourceMap[payment.source_id] || null) : null,
+            payment.notes,
+            payment.created_at || new Date().toISOString(),
+          ],
+          onSuccess: () => existingCcPays.add(dedupKey),
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing credit card payments...');
-      }
+      (delta) => emitStepProgress(delta, 'Importing card payments...', 'cards', 3)
     );
 
     // 9. Loan payments
-    await processBatch(
+    await runStatementChunks(
       loan_payments || [],
-      async (payment) => {
+      (payment) => {
         const newLoanId = loanMap[payment.loan_id];
+        if (!newLoanId) return null;
+        const dedupKey = `${newLoanId}|${payment.payment_date}|${Number(payment.payment_amount)}|${payment.payment_type}`;
+        if (mode === 'merge' && existingLoanPays.has(dedupKey)) return null;
 
-        if (!newLoanId) {
-          console.warn(
-            `Skipping loan payment ${payment.id}. Loan ${payment.loan_id} was not restored.`
-          );
-          return;
-        }
-
-        const newTransactionId = payment.transaction_id ?
-        transactionMap[payment.transaction_id] || null :
-        null;
-
-        if (mode === 'merge') {
-          try {
-            const existing = await executeSql(
-              `SELECT id
-         FROM loan_payments
-         WHERE loan_id = ?
-           AND payment_date = ?
-           AND payment_amount = ?
-           AND payment_type = ?
-         LIMIT 1`,
-              [
-              newLoanId,
-              payment.payment_date,
-              payment.payment_amount,
-              payment.payment_type]
-
-            );
-
-            if (existing.rows.length > 0) {
-              return;
-            }
-          } catch (e) {
-            console.error(
-              'Loan payment insert failed',
-              {
-                paymentId: payment.id,
-                backupLoanId: payment.loan_id,
-                mappedLoanId: newLoanId,
-                backupTransactionId: payment.transaction_id,
-                mappedTransactionId: newTransactionId
-              },
-              e
-            );
-            throw e;
-          }
-        }
-
-        if (payment.transaction_id && !transactionMap[payment.transaction_id]) {
-          console.warn(
-            `Loan payment ${payment.id}: transaction ${payment.transaction_id} was not restored.`
-          );
-        }
-
-        await executeSql(
-          `INSERT INTO loan_payments
-      (
-        loan_id,
-        payment_date,
-        payment_amount,
-        principal_component,
-        interest_component,
-        remaining_balance,
-        payment_type,
-        payment_source_id,
-        payment_category_id,
-        transaction_id,
-        remarks,
-        created_at
-      )
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-          [
-          newLoanId,
-          payment.payment_date,
-          payment.payment_amount,
-          payment.principal_component,
-          payment.interest_component,
-          payment.remaining_balance,
-          payment.payment_type,
-          payment.payment_source_id ?
-          sourceMap[payment.payment_source_id] || null :
-          null,
-
-          payment.payment_category_id ?
-          categoryMap[payment.payment_category_id] || null :
-          null,
-          payment.transaction_id ?
-          transactionMap[payment.transaction_id] || null :
-          null,
-          payment.remarks,
-          payment.created_at]
-
-        );
+        const newTransactionId = resolveTxIdAcrossPasses(payment.transaction_id);
+        return {
+          sql: `INSERT INTO loan_payments (
+            loan_id, payment_date, payment_amount, principal_component,
+            interest_component, remaining_balance, payment_type, payment_source_id,
+            payment_category_id, transaction_id, remarks, created_at
+          ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+          params: [
+            newLoanId,
+            payment.payment_date,
+            payment.payment_amount,
+            payment.principal_component,
+            payment.interest_component,
+            payment.remaining_balance,
+            payment.payment_type,
+            payment.payment_source_id ? (sourceMap[payment.payment_source_id] || null) : null,
+            payment.payment_category_id ? (categoryMap[payment.payment_category_id] || null) : null,
+            newTransactionId,
+            payment.remarks,
+            payment.created_at,
+          ],
+          onSuccess: () => existingLoanPays.add(dedupKey),
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing loan payments...');
-      }
+      (delta) => emitStepProgress(delta, 'Importing loan payments...', 'bills_loans', 3)
     );
 
-    // 8. Budgets
-    await processBatch(
+    // 10. Budgets (direct batched INSERT)
+    await runStatementChunks(
       budgets,
-      async (budget) => {
-        const mappedCategoryId = categoryMap[budget.category_id] || null;
-
-        if (mode === 'merge') {
-          const existing = await executeSql(
-            `SELECT id
-         FROM budgets
-         WHERE category_id = ?
-           AND month = ?`,
-            [
-            mappedCategoryId,
-            budget.month]
-
-          );
-
-          if (existing.rows.length > 0) {
-            return;
-          }
-        }
-
-        await createBudget({
-          ...budget,
-          category_id: mappedCategoryId
-        });
+      (budget) => {
+        const mappedCategoryId = budget.category_id != null ? (categoryMap[budget.category_id] || null) : null;
+        const dedupKey = `${mappedCategoryId ?? ''}|${budget.month}`;
+        if (mode === 'merge' && existingBudgets.has(dedupKey)) return null;
+        return {
+          sql: 'INSERT INTO budgets (category_id, monthly_limit, month) VALUES (?,?,?)',
+          params: [mappedCategoryId, budget.monthly_limit, budget.month],
+          onSuccess: () => existingBudgets.add(dedupKey),
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing budgets...');
-      }
+      (delta) => emitStepProgress(delta, 'Importing budgets...', 'bills_loans', 3)
     );
 
-    // 8b. Category Budgets
-    await processBatch(
+    // 10b. Category Budgets
+    await runStatementChunks(
       restoredCategoryBudgets || [],
-      async (item) => {
+      (item) => {
         const mappedCatId = categoryMap[item.category_id];
-        if (!mappedCatId) return;
-
-        if (mode === 'merge') {
-          const existing = await executeSql(
-            `SELECT id FROM category_budgets WHERE category_id = ? AND month = ? AND year = ? LIMIT 1`,
-            [mappedCatId, item.month, item.year]
-          );
-          if (existing.rows.length > 0) return;
-        }
-
-        await executeSql(
-          `INSERT OR REPLACE INTO category_budgets
-      (
-        category_id,
-        amount,
-        month,
-        year,
-        created_at,
-        updated_at
-      )
-      VALUES (?,?,?,?,?,?)`,
-          [
-          mappedCatId,
-          item.amount,
-          item.month,
-          item.year,
-          item.created_at || new Date().toISOString(),
-          item.updated_at || new Date().toISOString()]
-
-        );
+        if (!mappedCatId) return null;
+        const dedupKey = `${mappedCatId}|${item.month}|${item.year}`;
+        if (mode === 'merge' && existingCatBudgets.has(dedupKey)) return null;
+        return {
+          sql: `INSERT OR REPLACE INTO category_budgets (
+            category_id, amount, month, year, created_at, updated_at
+          ) VALUES (?,?,?,?,?,?)`,
+          params: [
+            mappedCatId,
+            item.amount,
+            item.month,
+            item.year,
+            item.created_at || new Date().toISOString(),
+            item.updated_at || new Date().toISOString(),
+          ],
+          onSuccess: () => existingCatBudgets.add(dedupKey),
+        };
       },
-      (count) => {
-        updateProgress(count, 'Importing category budgets...');
-      }
+      (delta) => emitStepProgress(delta, 'Importing category budgets...', 'bills_loans', 3)
     );
 
-    // 8c. Merge bill_deleted_occurrences
-    safeOnProgress(80, 'Merging deleted occurrences...');
+    // 10c. Bill Deleted Occurrences
     const cleanDeletedOccurrences = Array.isArray(bill_deleted_occurrences) ? bill_deleted_occurrences : [];
-    for (const occ of cleanDeletedOccurrences) {
-      const newParentId = billMap[occ.parent_bill_id];
-      if (!newParentId) continue;
-      try {
-        await executeSql(
-          `INSERT OR IGNORE INTO bill_deleted_occurrences (parent_bill_id, recurrence_occurrence_key, deleted_at) VALUES (?,?,?)`,
-          [newParentId, occ.recurrence_occurrence_key, occ.deleted_at]
-        );
-      } catch (e) {
-        console.warn('Failed to merge deleted occurrence', occ.id, e);
-      }
-    }
-
-    // 8d. Bill Linked Transactions
-    // Use cleanBillLinkedTxs — already deduplicated and re-pointed above.
-    await processBatch(
-      cleanBillLinkedTxs || [],
-      async (item) => {
-        const newBillId = billMap[item.bill_id];
-        const newTransactionId = transactionMap[item.transaction_id];
-
-        if (!newBillId || !newTransactionId) {
-          return;
-        }
-
-        // FIX: Check for an existing (bill_id, transaction_id) pair before inserting.
-        // In replace mode this is normally safe, but in merge mode — or if step 6
-        // already wrote linked_transaction_id on the bill — a duplicate row can slip
-        // through and cause the bill to appear twice in the UI.
-        const existingLink = await executeSql(
-          `SELECT id FROM bill_linked_transactions WHERE bill_id = ? AND transaction_id = ? LIMIT 1`,
-          [newBillId, newTransactionId]
-        );
-
-        if (existingLink.rows.length > 0) {
-          return;
-        }
-
-        await executeSql(
-          `INSERT INTO bill_linked_transactions
-      (
-        bill_id,
-        transaction_id,
-        linked_at
-      )
-      VALUES (?,?,?)`,
-          [
-          newBillId,
-          newTransactionId,
-          item.linked_at || new Date().toISOString()]
-
-        );
-      },
-      (count) => {
-        updateProgress(count, 'Importing bill linked transactions...');
+    await runStatementChunks(
+      cleanDeletedOccurrences,
+      (occ) => {
+        const newParentId = billMap[discardedToWinner[occ.parent_bill_id] ?? occ.parent_bill_id];
+        if (!newParentId) return null;
+        const dedupKey = `${newParentId}|${occ.recurrence_occurrence_key}`;
+        if (mode === 'merge' && existingDeletedOccs.has(dedupKey)) return null;
+        return {
+          sql: 'INSERT OR IGNORE INTO bill_deleted_occurrences (parent_bill_id, recurrence_occurrence_key, deleted_at) VALUES (?,?,?)',
+          params: [newParentId, occ.recurrence_occurrence_key, occ.deleted_at],
+          onSuccess: () => existingDeletedOccs.add(dedupKey),
+        };
       }
     );
 
-    // 8d. Backfill bill_id on transactions from bill_linked_transactions.
-    // Handles old backups where bill_id was null on the transaction row but
-    // the junction table had the correct mapping. The export now writes bill_id
-    // correctly, but this step ensures older backups restore cleanly too.
-    // We also always run it as a safety net in case anything slipped through.
-    for (const item of cleanBillLinkedTxs) {
-      const newBillId = billMap[item.bill_id];
-      const newTransactionId = transactionMap[item.transaction_id];
+    // 10d. Bill Linked Transactions + backfill transactions.bill_id
+    const txBillBackfillStmts = [];
+    await runStatementChunks(
+      cleanBillLinkedTxs || [],
+      (item) => {
+        const newBillId = billMap[item.bill_id];
+        const newTransactionId = resolveTxIdAcrossPasses(item.transaction_id);
+        if (!newBillId || !newTransactionId) return null;
 
-      if (!newBillId || !newTransactionId) continue;
-
-      try {
-        const txRes = await executeSql(
-          `SELECT bill_id FROM transactions WHERE id = ?`,
-          [newTransactionId]
-        );
-        let currentBillId = txRes.rows.length > 0 ? txRes.rows.item(0).bill_id : null;
-        if (currentBillId == null || currentBillId === 0) {
-          await executeSql(
-            `UPDATE transactions
-             SET bill_id = ?
-             WHERE id = ?`,
-            [newBillId, newTransactionId]
-          );
+        const existingBillIdOnTx = existingTxBillById.get(newTransactionId);
+        if (existingBillIdOnTx == null || existingBillIdOnTx === 0) {
+          txBillBackfillStmts.push({
+            sql: 'UPDATE transactions SET bill_id = ? WHERE id = ?',
+            params: [newBillId, newTransactionId],
+          });
+          existingTxBillById.set(newTransactionId, newBillId);
         }
-      } catch (e) {
-        console.warn(`Failed to backfill bill_id on transaction ${newTransactionId}`, e);
-      }
+
+        const dedupKey = `${newBillId}|${newTransactionId}`;
+        if (mode === 'merge' && existingBillLinks.has(dedupKey)) return null;
+        return {
+          sql: 'INSERT INTO bill_linked_transactions (bill_id, transaction_id, linked_at) VALUES (?,?,?)',
+          params: [newBillId, newTransactionId, item.linked_at || new Date().toISOString()],
+          onSuccess: () => existingBillLinks.add(dedupKey),
+        };
+      },
+      (delta) => emitStepProgress(delta, 'Linking bill history...', 'bills_loans', 3)
+    );
+
+    if (txBillBackfillStmts.length > 0) {
+      await runStatementChunks(txBillBackfillStmts, (s) => s);
     }
 
-    // 8e. Smart Notepads
+    // 10e. Smart Notepads
     if (restoredSmartNotepads.length > 0) {
-      await processBatch(
+      await runStatementChunks(
         restoredSmartNotepads,
-        async (item) => {
+        (item) => {
           const trimmedTitle = (item.title || '').trim();
-          if (!trimmedTitle) return;
-
-          if (mode === 'merge') {
-            const existing = await executeSql(
-              `SELECT id FROM smart_notepads WHERE title = ? LIMIT 1`,
-              [trimmedTitle]
-            );
-            if (existing.rows.length > 0) {
-              return;
-            }
-          }
+          if (!trimmedTitle) return null;
+          if (mode === 'merge' && existingNotepads.has(trimmedTitle)) return null;
 
           let dataStr = '';
           if (typeof item.data === 'string') {
@@ -1899,11 +1642,11 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
           }
 
           if (mode === 'replace' && item.id != null) {
-            await executeSql(
-              `INSERT OR REPLACE INTO smart_notepads
-               (id, title, data, total_income, total_expense, net_total, is_pinned, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
+            return {
+              sql: `INSERT OR REPLACE INTO smart_notepads (
+                id, title, data, total_income, total_expense, net_total, is_pinned, created_at, updated_at
+              ) VALUES (?,?,?,?,?,?,?,?,?)`,
+              params: [
                 item.id,
                 trimmedTitle,
                 dataStr,
@@ -1912,37 +1655,42 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
                 Number(item.net_total) || 0,
                 item.is_pinned ? 1 : 0,
                 item.created_at || new Date().toISOString(),
-                item.updated_at || new Date().toISOString()
-              ]
-            );
-          } else {
-            await executeSql(
-              `INSERT INTO smart_notepads
-               (title, data, total_income, total_expense, net_total, is_pinned, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                trimmedTitle,
-                dataStr,
-                Number(item.total_income) || 0,
-                Number(item.total_expense) || 0,
-                Number(item.net_total) || 0,
-                item.is_pinned ? 1 : 0,
-                item.created_at || new Date().toISOString(),
-                item.updated_at || new Date().toISOString()
-              ]
-            );
+                item.updated_at || new Date().toISOString(),
+              ],
+            };
           }
+
+          return {
+            sql: `INSERT INTO smart_notepads (
+              title, data, total_income, total_expense, net_total, is_pinned, created_at, updated_at
+            ) VALUES (?,?,?,?,?,?,?,?)`,
+            params: [
+              trimmedTitle,
+              dataStr,
+              Number(item.total_income) || 0,
+              Number(item.total_expense) || 0,
+              Number(item.net_total) || 0,
+              item.is_pinned ? 1 : 0,
+              item.created_at || new Date().toISOString(),
+              item.updated_at || new Date().toISOString(),
+            ],
+            onSuccess: () => existingNotepads.add(trimmedTitle),
+          };
         },
-        (count) => {
-          updateProgress(count, 'Importing Smart Notepads...');
-        }
+        (delta) => emitStepProgress(delta, 'Importing Smart Notepads...', 'notepads', 3)
       );
     }
 
     // Post-restore synchronization lifecycle
-    safeOnProgress(95, 'Synchronizing credit cards & bills...');
+    emitProgress(95, 'Synchronizing credit cards & bills...', {
+      phase: 'finalizing',
+      stepIndex: 4,
+      totalSteps: 4,
+      processedItems: totalItems,
+      totalItems,
+      counts: { restored: restoredCount, skipped: skippedCount },
+    }, true);
 
-    // Synchronize credit card totals & bill amount for each card
     try {
       const { refreshCreditCardTotals, syncCreditCardBillAmount } = require('./creditCards');
       const allCards = Object.values(cardMap);
@@ -1959,26 +1707,21 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
       console.warn('Post-restore credit card sync failed:', e);
     }
 
-    // Heal duplicate bills & sync bill statuses
-    try {
-      const { healDuplicateBills, syncBillStatuses } = require('./bills');
-      await healDuplicateBills();
-      await syncBillStatuses();
-    } catch (e) {
-      console.warn('Post-restore bill healing failed:', e);
+    if (cleanBills.length > 0 || cleanBillLinkedTxs.length > 0) {
+      try {
+        const { healDuplicateBills, syncBillStatuses } = require('./bills');
+        await healDuplicateBills();
+        await syncBillStatuses();
+      } catch (e) {
+        console.warn('Post-restore bill healing failed:', e);
+      }
     }
 
-    // Only restore user preferences (enabled, hour, minute)
-    // Never restore notification_identifier — it's device-specific
     if (restoredNotifications.length > 0) {
       for (const ns of restoredNotifications) {
         try {
-          const isHourCorrupted = typeof ns.hour === 'string';
-          const isMinuteCorrupted = typeof ns.minute === 'string';
-
-          // If corrupted, use safe defaults instead of skipping
-          const safeHour = isHourCorrupted ? 9 : Number(ns.hour) || 0;
-          const safeMinute = isMinuteCorrupted ? 0 : Number(ns.minute) || 0;
+          const safeHour = typeof ns.hour === 'string' ? 9 : Number(ns.hour) || 0;
+          const safeMinute = typeof ns.minute === 'string' ? 0 : Number(ns.minute) || 0;
           const safeEnabled = ns.enabled === 1 || ns.enabled === true ? 1 : 0;
 
           const existing = await getNotificationByType(ns.type);
@@ -1988,7 +1731,7 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
               hour: safeHour,
               minute: safeMinute,
               title: ns.title || existing.title,
-              body: ns.body || existing.body
+              body: ns.body || existing.body,
             });
           }
         } catch (e) {
@@ -2004,16 +1747,15 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
       }
     }
 
-    // Restore auto backup preferences if present
-    if (backupData.data && backupData.data.auto_backup_settings) {
+    if (rawData.auto_backup_settings) {
       try {
         const { getAutomaticBackupConfig, setAutomaticBackupConfig } = require('./automaticBackupService');
         const currentCfg = await getAutomaticBackupConfig();
-        const incoming = backupData.data.auto_backup_settings;
+        const incoming = rawData.auto_backup_settings;
         const mergedCfg = {
           ...currentCfg,
           backupTime: incoming.backupTime || currentCfg.backupTime || '23:00',
-          enabled: incoming.enabled ? (Platform.OS === 'android' ? !!currentCfg.directoryUri : true) : false
+          enabled: incoming.enabled ? (Platform.OS === 'android' ? !!currentCfg.directoryUri : true) : false,
         };
         await setAutomaticBackupConfig(mergedCfg);
       } catch (e) {
@@ -2021,15 +1763,42 @@ export async function restoreBackup(backupData, mode = 'replace', onProgress = n
       }
     }
 
-    safeOnProgress(100, 'Restore completed successfully!');
+    const elapsedMs = Date.now() - startTime;
+    emitProgress(100, 'Restore completed successfully!', {
+      phase: 'done',
+      stepIndex: 4,
+      totalSteps: 4,
+      processedItems: totalItems,
+      totalItems,
+      counts: { restored: restoredCount, skipped: skippedCount },
+    }, true);
+
     events.emit('transactionsChanged', { action: 'restore' });
     events.emit('categoriesChanged', { action: 'restore' });
     events.emit('sourcesChanged', { action: 'restore' });
+    events.emit('billsChanged', { action: 'restore' });
+    events.emit('loansChanged', { action: 'restore' });
+    events.emit('loanPaymentsChanged', { action: 'restore' });
+    events.emit('budgetsChanged', { action: 'restore' });
+    events.emit('statementChanged', { action: 'restore' });
     await yieldToUI();
-    return { success: true };
+
+    return {
+      success: true,
+      counts: { restored: restoredCount, skipped: skippedCount },
+      elapsedMs,
+    };
   } catch (error) {
     console.error('Restore failed:', error);
-    await rollback();
+    try {
+      if (mode === 'replace' && replaceSnapshot) {
+        await restoreReplaceSnapshot(replaceSnapshot, emitProgress);
+      } else if (mode === 'merge' && mergeMaxIds) {
+        await rollbackMergeByMaxIds(mergeMaxIds, emitProgress);
+      }
+    } catch (rollbackErr) {
+      console.error('Database rollback failed critically:', rollbackErr);
+    }
     throw error;
   }
 }

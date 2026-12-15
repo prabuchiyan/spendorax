@@ -72,8 +72,19 @@ function executeCustomSelect(sql, lowerSql, params, readTable) {
 function createWebExecuteSql() {
   const prefix = 'mm_db_';
 
+  let activeBatchCache = null;
+
   function ensureTable(name) {
     const key = prefix + name;
+    if (activeBatchCache) {
+      if (!activeBatchCache.tables.has(name)) {
+        const existing = localStorage.getItem(key);
+        const existingMeta = localStorage.getItem(prefix + name + '_meta');
+        activeBatchCache.tables.set(name, existing ? JSON.parse(existing) : []);
+        activeBatchCache.metas.set(name, existingMeta ? JSON.parse(existingMeta) : { nextId: 1 });
+      }
+      return;
+    }
     if (!localStorage.getItem(key)) {
       localStorage.setItem(key, JSON.stringify([]));
       localStorage.setItem(prefix + name + '_meta', JSON.stringify({ nextId: 1 }));
@@ -82,11 +93,34 @@ function createWebExecuteSql() {
 
   function readTable(name) {
     ensureTable(name);
+    if (activeBatchCache) {
+      return activeBatchCache.tables.get(name);
+    }
     return JSON.parse(localStorage.getItem(prefix + name) || '[]');
   }
 
   function writeTable(name, rows) {
+    if (activeBatchCache) {
+      activeBatchCache.tables.set(name, rows);
+      return;
+    }
     localStorage.setItem(prefix + name, JSON.stringify(rows));
+  }
+
+  function readMeta(name) {
+    ensureTable(name);
+    if (activeBatchCache) {
+      return activeBatchCache.metas.get(name);
+    }
+    return JSON.parse(localStorage.getItem(prefix + name + '_meta') || '{"nextId":1}');
+  }
+
+  function writeMeta(name, meta) {
+    if (activeBatchCache) {
+      activeBatchCache.metas.set(name, meta);
+      return;
+    }
+    localStorage.setItem(prefix + name + '_meta', JSON.stringify(meta));
   }
 
   // ── UPDATE parser ──────────────────────────────────────────────────────────
@@ -236,7 +270,7 @@ function createWebExecuteSql() {
     return true;
   }
 
-  return async function executeSql(sql, params = []) {
+  const webExecuteSql = async function (sql, params = []) {
     const s = sql.trim();
     const l = s.toLowerCase();
 
@@ -255,9 +289,9 @@ function createWebExecuteSql() {
       const table = m[1];
       const cols = m[2].split(',').map(c => c.trim());
       const rows = readTable(table);
-      const metaKey = prefix + table + '_meta';
-      const meta = JSON.parse(localStorage.getItem(metaKey) || '{"nextId":1}');
+      const meta = readMeta(table);
       const isIgnore = /insert\s+or\s+ignore/i.test(s);
+      const isReplace = /insert\s+or\s+replace/i.test(s);
       const obj = {};
 
       for (let i = 0; i < cols.length; i++) {
@@ -283,9 +317,29 @@ function createWebExecuteSql() {
         }
       }
 
+      if (isReplace) {
+        const replaceIdx = rows.findIndex(r => {
+          if (obj.id != null && r.id != null && String(r.id) === String(obj.id) && cols.includes('id')) {
+            return true;
+          }
+          if (table === 'category_budgets') {
+            return String(r.category_id) === String(obj.category_id) &&
+              Number(r.month) === Number(obj.month) &&
+              Number(r.year) === Number(obj.year);
+          }
+          return false;
+        });
+        if (replaceIdx !== -1) {
+          rows[replaceIdx] = obj;
+          writeTable(table, rows);
+          writeMeta(table, meta);
+          return { insertId: obj.id, rows: makeRows([]) };
+        }
+      }
+
       rows.push(obj);
       writeTable(table, rows);
-      localStorage.setItem(metaKey, JSON.stringify(meta));
+      writeMeta(table, meta);
       return { insertId: obj.id, rows: makeRows([]) };
     }
 
@@ -697,6 +751,16 @@ function createWebExecuteSql() {
       const filtered = rows.filter(row => {
         const localParamStart = paramIndex;
         for (const cond of conditions) {
+          const gtMatch = cond.match(/^([a-zA-Z0-9_]+)\s*>\s*\?$/i);
+          if (gtMatch) {
+            const column = gtMatch[1];
+            const value = Number(params[paramIndex++]);
+            if (!(Number(row[column]) > value)) {
+              paramIndex = localParamStart;
+              return true;
+            }
+            continue;
+          }
           const match = cond.match(/([a-zA-Z0-9_]+)\s*=\s*\?/i);
           if (!match) throw new Error('Unsupported DELETE WHERE: ' + cond);
           const column = match[1];
@@ -717,6 +781,27 @@ function createWebExecuteSql() {
     // fallback: no-op
     return { rows: makeRows([]) };
   };
+
+  webExecuteSql.runBatch = async function runWebBatch(statements = []) {
+    activeBatchCache = { tables: new Map(), metas: new Map() };
+    try {
+      const results = [];
+      for (const stmt of statements) {
+        results.push(await webExecuteSql(stmt.sql, stmt.params || []));
+      }
+      for (const [tableName, rows] of activeBatchCache.tables.entries()) {
+        localStorage.setItem(prefix + tableName, JSON.stringify(rows));
+      }
+      for (const [tableName, meta] of activeBatchCache.metas.entries()) {
+        localStorage.setItem(prefix + tableName + '_meta', JSON.stringify(meta));
+      }
+      return results;
+    } finally {
+      activeBatchCache = null;
+    }
+  };
+
+  return webExecuteSql;
 }
 
 function isSelectQuery(sql) {
@@ -726,8 +811,61 @@ function isSelectQuery(sql) {
 function getNativeDb() {
   if (!db) {
     db = SQLite.openDatabaseSync('spendorax.db');
+    try {
+      db.execSync('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;');
+    } catch (e) {
+      // Ignore if pragma is unsupported in current SQLite runtime
+    }
   }
   return db;
+}
+
+export async function executeBatch(statements = []) {
+  if (!Array.isArray(statements) || statements.length === 0) return [];
+  if (Platform.OS === 'web') {
+    if (!db) db = createWebExecuteSql();
+    if (typeof db.runBatch === 'function') {
+      return db.runBatch(statements);
+    }
+    const results = [];
+    for (const stmt of statements) {
+      results.push(await executeSql(stmt.sql, stmt.params || []));
+    }
+    return results;
+  }
+
+  const nativeDb = getNativeDb();
+  const results = [];
+  nativeDb.withTransactionSync(() => {
+    for (const stmt of statements) {
+      const sql = stmt.sql;
+      const params = stmt.params || [];
+      if (isSelectQuery(sql)) {
+        const rows = nativeDb.getAllSync(sql, params);
+        results.push({
+          rows: {
+            _array: rows,
+            length: rows.length,
+            item: (index) => rows[index],
+          },
+          rowsAffected: 0,
+          insertId: undefined,
+        });
+      } else {
+        const result = nativeDb.runSync(sql, params);
+        results.push({
+          rows: {
+            _array: [],
+            length: 0,
+            item: () => undefined,
+          },
+          rowsAffected: result.changes ?? 0,
+          insertId: result.lastInsertRowId ?? undefined,
+        });
+      }
+    }
+  });
+  return results;
 }
 
 export function executeSql(sql, params = []) {

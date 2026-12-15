@@ -65,6 +65,8 @@ export default function MuiDateTimePicker({ visible, initialDate, onClose, onSel
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
   };
 
+  if (!visible) return null;
+
   const now = new Date();
   const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 

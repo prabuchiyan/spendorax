@@ -1,16 +1,63 @@
-export async function healBogusStatementRefunds() {
+import { Platform } from "react-native";
+
+function buildPlaceholders(arr) {
+  return arr.map(() => "?").join(",");
+}
+
+export async function healBogusStatementRefunds(options = {}) {
+  const {
+    cardIds = null,
+    preloadedCards = null,
+    preloadedTxs = null,
+    preloadedStatements = null,
+  } = options || {};
   try {
-    const stmtsRes = await executeSql(`SELECT * FROM credit_card_statements`, []);
-    const stmts = rowsToArray(stmtsRes).filter((s) => Number(s.refunds || 0) > 0);
-    if (!stmts.length) return;
+    let stmts = preloadedStatements;
+    if (!Array.isArray(stmts)) {
+      if (Array.isArray(cardIds) && cardIds.length > 0) {
+        const ph = buildPlaceholders(cardIds);
+        const stmtsRes = await executeSql(
+          `SELECT * FROM credit_card_statements WHERE card_id IN (${ph})`,
+          cardIds
+        );
+        stmts = rowsToArray(stmtsRes);
+      } else {
+        const stmtsRes = await executeSql(`SELECT * FROM credit_card_statements`, []);
+        stmts = rowsToArray(stmtsRes);
+      }
+    }
+    const targetStmts = stmts.filter((s) => Number(s.refunds || 0) > 0);
+    if (!targetStmts.length) return;
 
-    for (const stmt of stmts) {
-      const cardRes = await executeSql(`SELECT source_id FROM credit_cards WHERE id = ?`, [stmt.card_id]);
-      if (!cardRes.rows.length) continue;
-      const sourceId = cardRes.rows.item(0).source_id;
+    const cardSourceById = new Map();
+    if (Array.isArray(preloadedCards)) {
+      for (const c of preloadedCards) cardSourceById.set(Number(c.id), c.source_id);
+    }
 
-      const txsRes = await executeSql(`SELECT * FROM transactions WHERE source_id = ?`, [sourceId]);
-      const cardTxs = rowsToArray(txsRes);
+    const txsBySourceId = new Map();
+    if (Array.isArray(preloadedTxs)) {
+      for (const t of preloadedTxs) {
+        const sid = Number(t.source_id);
+        if (!txsBySourceId.has(sid)) txsBySourceId.set(sid, []);
+        txsBySourceId.get(sid).push(t);
+      }
+    }
+
+    for (const stmt of targetStmts) {
+      let sourceId = cardSourceById.get(Number(stmt.card_id));
+      if (sourceId === undefined) {
+        const cardRes = await executeSql(`SELECT source_id FROM credit_cards WHERE id = ?`, [stmt.card_id]);
+        if (!cardRes.rows.length) continue;
+        sourceId = cardRes.rows.item(0).source_id;
+        cardSourceById.set(Number(stmt.card_id), sourceId);
+      }
+
+      let cardTxs = txsBySourceId.get(Number(sourceId));
+      if (!cardTxs) {
+        const txsRes = await executeSql(`SELECT * FROM transactions WHERE source_id = ?`, [sourceId]);
+        cardTxs = rowsToArray(txsRes);
+        txsBySourceId.set(Number(sourceId), cardTxs);
+      }
       const { refunds: actualRefunds } = calcCycleAmounts(cardTxs, stmt.statement_start, stmt.statement_end);
 
       // If statement's refunds exceeds actual merchant refunds
@@ -33,6 +80,9 @@ export async function healBogusStatementRefunds() {
            WHERE id = ?`,
           [actualRefunds, newClosingBalance, newPayments, stmt.id]
         );
+        stmt.refunds = actualRefunds;
+        stmt.closing_balance = newClosingBalance;
+        stmt.payments = newPayments;
 
         if (stmt.bill_id) {
           await executeSql(
@@ -274,66 +324,18 @@ function getAllCycles(statementDay, fromDate, todayDate) {
 
 // ─── core scheduler for a single card ────────────────────────────────────────
 
-async function processCard(card, allTransactions, allStatements, allBills) {
-  // ── TEMPORARY DEBUG — remove after fixing ─────────────────────────────────
-  console.log("[CC Debug] Processing card:", {
-    id: card.id,
-    name: card.name,
-    payment_bill_id: card.payment_bill_id,
-    source_id: card.source_id,
-    status: card.status,
-    statement_day: card.statement_day
-  });
-
-  console.log("[CC Debug] Total bills loaded:", allBills.length);
-  console.log(
-    "[CC Debug] Bill ids in allBills:",
-    allBills.map((b) => b.id)
-  );
-
-  const templateInList = allBills.find(
-    (b) => Number(b.id) === Number(card.payment_bill_id)
-  );
-  console.log(
-    "[CC Debug] Template found in allBills?",
-    !!templateInList,
-    templateInList ?
-      {
-        id: templateInList.id,
-        name: templateInList.name,
-        deleted_at: templateInList.deleted_at,
-        notes: templateInList.notes
-      } :
-      "NOT FOUND"
-  );
-
-  const cardTxsCheck = allTransactions.filter(
-    (t) => Number(t.source_id) === Number(card.source_id)
-  );
-  console.log(
-    "[CC Debug] Transactions for this card source:",
-    cardTxsCheck.length,
-    cardTxsCheck.map((t) => ({
-      id: t.id,
-      date: t.date,
-      type: t.type,
-      amount: t.amount,
-      source_id: t.source_id
-    }))
-  );
-  // ── END DEBUG ──────────────────────────────────────────────────────────────
-
+async function processCard(card, allTransactions, allStatements, allBills, stateTracker = null) {
   const today = new Date();
   const todayStr = formatDate(today);
 
   const statementDay = Number(card.statement_day);
-  if (!statementDay || card.status !== "active") return;
+  if (!statementDay || card.status !== "active") return [];
 
   if (!card.payment_bill_id) {
     console.warn(
       `[CC Scheduler] Card ${card.id} (${card.name}) has no payment_bill_id — skipping`
     );
-    return;
+    return [];
   }
 
   // Load template directly from allBills (already fetched upfront),
@@ -350,7 +352,7 @@ async function processCard(card, allTransactions, allStatements, allBills) {
       console.warn(
         `[CC Scheduler] Could not repair template for card ${card.id} (${card.name}) — skipping`
       );
-      return;
+      return [];
     }
   }
 
@@ -358,14 +360,17 @@ async function processCard(card, allTransactions, allStatements, allBills) {
     (t) => Number(t.source_id) === Number(card.source_id)
   );
 
-  if (cardTxs.length === 0) return;
+  if (cardTxs.length === 0) return [];
 
-  const sortedDates = cardTxs.
-    map((t) => String(t.date || "").slice(0, 10)).
-    filter(Boolean).
-    sort();
+  let firstTxDateStr = null;
+  for (let i = 0; i < cardTxs.length; i++) {
+    const dStr = String(cardTxs[i].date || "").slice(0, 10);
+    if (dStr && (!firstTxDateStr || dStr < firstTxDateStr)) {
+      firstTxDateStr = dStr;
+    }
+  }
+  if (!firstTxDateStr) return cardTxs;
 
-  const firstTxDateStr = sortedDates[0];
   const fromDate = new Date(firstTxDateStr);
   const cycles = getAllCycles(statementDay, fromDate, today);
 
@@ -377,9 +382,12 @@ async function processCard(card, allTransactions, allStatements, allBills) {
       allStatements,
       allBills,
       todayStr,
-      template
+      template,
+      stateTracker
     );
   }
+
+  return cardTxs;
 }
 
 async function processCycle(
@@ -389,14 +397,9 @@ async function processCycle(
   allStatements,
   allBills,
   todayStr,
-  template) {
+  template,
+  stateTracker = null) {
   const { statementDateStr, cycleStart, cycleEnd } = cycle;
-
-  // ── TEMPORARY DEBUG ───────────────────────────────────────────────────────
-  console.log(
-    `[CC Cycle Debug] Card ${card.id} | Statement: ${statementDateStr} | Cycle: ${cycleStart} → ${cycleEnd}`
-  );
-  // ── END DEBUG ──
 
   // ── Check existing statement for this cycle ───────────────────────────────
   const existingStatement = allStatements.find(
@@ -579,32 +582,17 @@ async function processCycle(
     // Calculate new closing balance keeping existing fees/interest and actual in-cycle refunds
     const closingBalance = Math.max(0, openingBalance + purchases + statementFees + statementInterest - statementRefunds);
 
-    console.log(
-      `[CC Cycle Debug] Amounts | opening: ${openingBalance} | purchases: ${purchases} | refunds: ${statementRefunds} | closing: ${closingBalance}`
-    );
-
-    const txsInCycle = cardTxs.filter((t) => {
-      const d = getTxDateString(t.date);
-      const rawD = String(t.date || "").slice(0, 10);
-      return (d >= cycleStart && d <= cycleEnd) || (rawD >= cycleStart && rawD <= cycleEnd);
-    });
-
-    console.log(
-      `[CC Cycle Debug] Txs in cycle:`,
-      txsInCycle.map((t) => ({
-        date: t.date?.slice(0, 10),
-        type: t.type,
-        amount: t.amount
-      }))
-    );
-
     if (closingBalance <= 0) {
       // Balance dropped to zero → remove statement + bill
       await softDeleteStatement(existingStatement);
+      if (stateTracker) {
+        stateTracker.anyBillChanged = true;
+        stateTracker.statementBillsChanged = true;
+      }
       return;
     }
 
-    await updateExistingStatement(
+    const updated = await updateExistingStatement(
       existingStatement,
       closingBalance,
       purchases,
@@ -614,8 +602,15 @@ async function processCycle(
       cycleStart,
       cycleEnd,
       statementFees,
-      statementInterest
+      statementInterest,
+      linkedBill
     );
+    if (updated && stateTracker) {
+      stateTracker.anyBillChanged = true;
+      if (updated.billUpdated) {
+        stateTracker.statementBillsChanged = true;
+      }
+    }
 
     existingStatement.statement_start = cycleStart;
     existingStatement.statement_end = cycleEnd;
@@ -813,6 +808,11 @@ async function processCycle(
     is_notified: 0,
   });
 
+  if (stateTracker) {
+    stateTracker.anyBillChanged = true;
+    stateTracker.statementBillsChanged = true;
+  }
+
   try {
     const { Platform } = require('react-native');
     if (Platform.OS !== 'web') {
@@ -918,7 +918,8 @@ async function updateExistingStatement(
   cycleStart,
   cycleEnd,
   fees = 0,
-  interest = 0
+  interest = 0,
+  preloadedLinkedBill = null
 ) {
   const minimumDue =
     closingBalance * (Number(card.minimum_due_percent || 0) / 100);
@@ -926,48 +927,70 @@ async function updateExistingStatement(
   const finalStart = cycleStart || statement.statement_start;
   const finalEnd = cycleEnd || statement.statement_end;
 
-  // Update statement row
-  await executeSql(
-    `UPDATE credit_card_statements SET
-       statement_start = ?,
-       statement_end   = ?,
-       opening_balance = ?,
-       purchases       = ?,
-       fees            = ?,
-       interest        = ?,
-       refunds         = ?,
-       closing_balance = ?,
-       minimum_due     = ?,
-       generated_at    = ?
-     WHERE id = ?`,
-    [
-      finalStart,
-      finalEnd,
-      openingBalance,
-      purchases,
-      fees,
-      interest,
-      effectiveRefunds,
-      closingBalance,
-      minimumDue,
-      ts,
-      statement.id,
-    ]
-  );
+  const sameFloat = (a, b) => Math.abs(Number(a || 0) - Number(b || 0)) < 1e-9;
+  const statementUnchanged =
+    statement.statement_start === finalStart &&
+    statement.statement_end === finalEnd &&
+    sameFloat(statement.opening_balance, openingBalance) &&
+    sameFloat(statement.purchases, purchases) &&
+    sameFloat(statement.fees, fees) &&
+    sameFloat(statement.interest, interest) &&
+    sameFloat(statement.refunds, effectiveRefunds) &&
+    sameFloat(statement.closing_balance, closingBalance) &&
+    sameFloat(statement.minimum_due, minimumDue);
 
-  // Update linked bill amount if not paid
+  let billUpdated = false;
+  if (!statementUnchanged) {
+    // Update statement row
+    await executeSql(
+      `UPDATE credit_card_statements SET
+         statement_start = ?,
+         statement_end   = ?,
+         opening_balance = ?,
+         purchases       = ?,
+         fees            = ?,
+         interest        = ?,
+         refunds         = ?,
+         closing_balance = ?,
+         minimum_due     = ?,
+         generated_at    = ?
+       WHERE id = ?`,
+      [
+        finalStart,
+        finalEnd,
+        openingBalance,
+        purchases,
+        fees,
+        interest,
+        effectiveRefunds,
+        closingBalance,
+        minimumDue,
+        ts,
+        statement.id,
+      ]
+    );
+  }
+
+  // Update linked bill amount if not paid and changed
   if (statement.bill_id) {
-    const bRes = await executeSql(`SELECT status, is_paid FROM bills WHERE id = ?`, [statement.bill_id]);
-    if (bRes.rows.length > 0) {
-      const b = bRes.rows.item(0);
-      if (b.status !== 'paid' && b.is_paid === 0) {
-        await executeSql(
-          `UPDATE bills SET amount = ?, updated_at = ? WHERE id = ?`,
-          [closingBalance, ts, statement.bill_id]
-        );
-      }
+    let b = preloadedLinkedBill;
+    if (!b) {
+      const bRes = await executeSql(`SELECT status, is_paid, amount FROM bills WHERE id = ?`, [statement.bill_id]);
+      b = bRes.rows.length > 0 ? bRes.rows.item(0) : null;
+    }
+    if (b && b.status !== 'paid' && b.is_paid === 0 && !sameFloat(b.amount, closingBalance)) {
+      await executeSql(
+        `UPDATE bills SET amount = ?, updated_at = ? WHERE id = ?`,
+        [closingBalance, ts, statement.bill_id]
+      );
+      billUpdated = true;
     }
   }
+
+  if (statementUnchanged && !billUpdated) {
+    return null;
+  }
+  return { statementUpdated: !statementUnchanged, billUpdated };
 }
 
 /**
@@ -989,66 +1012,123 @@ async function softDeleteStatement(statement) {
   );
 }
 
-// ─── public: run scheduler for all active cards ───────────────────────────────
-export async function runCreditCardStatementScheduler() {
+// ─── public: run scheduler for all or scoped active cards ─────────────────────
+export async function runCreditCardStatementScheduler(options = {}) {
+  const { cardIds = null, preloadedCards = null, skipHealPaidBills = false } = options || {};
+  const isScoped = Array.isArray(cardIds) && cardIds.length > 0;
+
   try {
-    await healBogusStatementRefunds();
     // Self-healing: Un-soft-delete any paid bills that were accidentally marked deleted by earlier buggy regeneration
-    try {
-      await executeSql(
-        `UPDATE bills SET deleted_at = NULL WHERE is_paid = 1 AND deleted_at IS NOT NULL`,
-        []
-      );
-      await executeSql(
-        `UPDATE bills SET deleted_at = NULL WHERE status = 'paid' AND deleted_at IS NOT NULL`,
-        []
-      );
-    } catch (healErr) {
-      console.warn("[CC Scheduler] Error healing soft-deleted paid bills:", healErr);
+    if (!skipHealPaidBills) {
+      try {
+        await executeSql(
+          `UPDATE bills SET deleted_at = NULL WHERE is_paid = 1 AND deleted_at IS NOT NULL`,
+          []
+        );
+        await executeSql(
+          `UPDATE bills SET deleted_at = NULL WHERE status = 'paid' AND deleted_at IS NOT NULL`,
+          []
+        );
+      } catch (healErr) {
+        console.warn("[CC Scheduler] Error healing soft-deleted paid bills:", healErr);
+      }
     }
 
-    const cardsRes = await executeSql(`SELECT * FROM credit_cards`, []);
-    const txRes = await executeSql(
-      `SELECT * FROM transactions`,
-      []
-    );
-    const statementsRes = await executeSql(
-      `SELECT * FROM credit_card_statements`,
-      []
-    );
-    const billsRes = await executeSql(`SELECT * FROM bills`, []);
+    let cards = preloadedCards;
+    if (!Array.isArray(cards)) {
+      if (isScoped) {
+        const ph = buildPlaceholders(cardIds);
+        const cardsRes = await executeSql(`SELECT * FROM credit_cards WHERE id IN (${ph})`, cardIds);
+        cards = rowsToArray(cardsRes);
+      } else {
+        const cardsRes = await executeSql(`SELECT * FROM credit_cards`, []);
+        cards = rowsToArray(cardsRes);
+      }
+    }
 
-    const cards = rowsToArray(cardsRes);
-    const txs = rowsToArray(txRes);
-    const statements = rowsToArray(statementsRes);
-    const bills = rowsToArray(billsRes);
+    if (cards.length === 0) return;
 
-    // ── TEMPORARY DEBUG — place AFTER variable declarations ──────────────────
-    console.log(
-      "[CC Debug] Scheduler started. Cards:",
-      cards.length,
-      "Bills:",
-      bills.length,
-      "Txs:",
-      txs.length
-    );
-    console.log(
-      "[CC Debug] All bill ids:",
-      bills.map((b) => b.id)
-    );
-    console.log(
-      "[CC Debug] Cards payment_bill_ids:",
-      cards.map((c) => ({ card: c.id, payment_bill_id: c.payment_bill_id }))
-    );
-    // ── END DEBUG ─────────────────────────────────────────────────────────────
+    let txs = [];
+    let statements = [];
+    let bills = [];
+
+    if (isScoped) {
+      const scopedSourceIds = Array.from(new Set(cards.map((c) => c.source_id).filter((id) => id != null)));
+      const scopedCardIds = cards.map((c) => c.id);
+      const cardPh = buildPlaceholders(scopedCardIds);
+      const stmtsPromise = executeSql(
+        `SELECT * FROM credit_card_statements WHERE card_id IN (${cardPh})`,
+        scopedCardIds
+      );
+      const txsPromise =
+        scopedSourceIds.length > 0
+          ? executeSql(
+              `SELECT * FROM transactions WHERE source_id IN (${buildPlaceholders(scopedSourceIds)})`,
+              scopedSourceIds
+            )
+          : Promise.resolve({ rows: { length: 0, item: () => undefined } });
+
+      const [txRes, statementsRes] = await Promise.all([txsPromise, stmtsPromise]);
+      txs = rowsToArray(txRes);
+      statements = rowsToArray(statementsRes);
+
+      const templateBillIds = Array.from(new Set(cards.map((c) => c.payment_bill_id).filter((id) => id != null)));
+      const stmtBillIds = Array.from(new Set(statements.map((s) => s.bill_id).filter((id) => id != null)));
+      const allRelevantBillIds = Array.from(new Set([...templateBillIds, ...stmtBillIds]));
+
+      if (Platform.OS !== "web" && allRelevantBillIds.length > 0) {
+        const billPh = buildPlaceholders(allRelevantBillIds);
+        if (templateBillIds.length > 0) {
+          const tplPh = buildPlaceholders(templateBillIds);
+          const billsRes = await executeSql(
+            `SELECT * FROM bills WHERE id IN (${billPh}) OR parent_bill_id IN (${tplPh})`,
+            [...allRelevantBillIds, ...templateBillIds]
+          );
+          bills = rowsToArray(billsRes);
+        } else {
+          const billsRes = await executeSql(
+            `SELECT * FROM bills WHERE id IN (${billPh})`,
+            allRelevantBillIds
+          );
+          bills = rowsToArray(billsRes);
+        }
+      } else if (Platform.OS === "web" || allRelevantBillIds.length === 0) {
+        const billsRes = await executeSql(`SELECT * FROM bills`, []);
+        bills = rowsToArray(billsRes);
+      }
+    } else {
+      const [txRes, statementsRes, billsRes] = await Promise.all([
+        executeSql(`SELECT * FROM transactions`, []),
+        executeSql(`SELECT * FROM credit_card_statements`, []),
+        executeSql(`SELECT * FROM bills`, []),
+      ]);
+      txs = rowsToArray(txRes);
+      statements = rowsToArray(statementsRes);
+      bills = rowsToArray(billsRes);
+    }
+
+    await healBogusStatementRefunds({
+      cardIds: isScoped ? cards.map((c) => c.id) : null,
+      preloadedCards: cards,
+      preloadedTxs: txs,
+      preloadedStatements: statements,
+    });
+
+    const stateTracker = { anyBillChanged: false, statementBillsChanged: false };
+    const { refreshCreditCardTotals, syncCreditCardBillAmount } = require("./creditCards");
 
     for (const card of cards) {
       try {
-        await processCard(card, txs, statements, bills);
+        const cardTxs = await processCard(card, txs, statements, bills, stateTracker);
         try {
-          const { refreshCreditCardTotals, syncCreditCardBillAmount } = require("./creditCards");
-          await refreshCreditCardTotals(card.id);
-          await syncCreditCardBillAmount(card.id);
+          const updatedCard = await refreshCreditCardTotals(card.id, {
+            cardOverride: card,
+            cardTxs: cardTxs && cardTxs.length >= 0 ? cardTxs : undefined,
+          });
+          const tplChanged = await syncCreditCardBillAmount(card.id, updatedCard || card, {
+            skipEvents: true,
+          });
+          if (tplChanged) stateTracker.anyBillChanged = true;
         } catch (syncErr) {
           console.warn(`[CC Scheduler] Card ${card.id} totals sync warning:`, syncErr);
         }
@@ -1060,7 +1140,15 @@ export async function runCreditCardStatementScheduler() {
       }
     }
 
-    emit("billsChanged");
+    if (!isScoped || stateTracker.anyBillChanged) {
+      emit("billsChanged");
+    }
+    if (stateTracker.statementBillsChanged) {
+      try {
+        const { syncBillNotifications } = require("./notificationService");
+        syncBillNotifications().catch(() => {});
+      } catch (_) {}
+    }
   } catch (err) {
     console.error("[CC Scheduler] Fatal error:", err);
     throw err;
@@ -1351,29 +1439,44 @@ export async function regenerateCreditCardStatement(statementId) {
  * Re-runs the scheduler for cards whose source matches the transaction's source_id.
  * Call this whenever a transaction touching a credit card source changes.
  */
-export async function onCardTransactionChanged(sourceId) {
+export async function onCardTransactionChanged(sourceIdOrIds) {
   try {
+    const sourceIds = Array.from(
+      new Set(
+        (Array.isArray(sourceIdOrIds) ? sourceIdOrIds : [sourceIdOrIds]).filter(
+          (id) => id !== null && id !== undefined && id !== ""
+        )
+      )
+    );
+    if (sourceIds.length === 0) return;
+
+    const ph = buildPlaceholders(sourceIds);
     const cardsRes = await executeSql(
-      `SELECT * FROM credit_cards WHERE source_id = ? AND status = 'active'`,
-      [sourceId]
+      `SELECT * FROM credit_cards WHERE source_id IN (${ph})`,
+      sourceIds
     );
 
     if (!cardsRes.rows.length) return; // Not a credit card source
 
-    // Refresh card totals and recurring bill amount
-    try {
+    const matchedCards = rowsToArray(cardsRes);
+    const activeCards = matchedCards.filter((c) => c.status === "active");
+    const inactiveCards = matchedCards.filter((c) => c.status !== "active");
+
+    if (inactiveCards.length > 0) {
       const { refreshCreditCardTotals, syncCreditCardBillAmount } = require("./creditCards");
-      for (let i = 0; i < cardsRes.rows.length; i++) {
-        const c = cardsRes.rows.item(i);
-        await refreshCreditCardTotals(c.id);
-        await syncCreditCardBillAmount(c.id);
+      for (const c of inactiveCards) {
+        const updatedCard = await refreshCreditCardTotals(c.id, { cardOverride: c });
+        await syncCreditCardBillAmount(c.id, updatedCard || c);
       }
-    } catch (e) {
-      console.warn("[CC Scheduler] Error syncing card totals onCardTransactionChanged:", e);
     }
 
-    // Full scheduler re-run (it loads fresh data)
-    await runCreditCardStatementScheduler();
+    if (activeCards.length > 0) {
+      await runCreditCardStatementScheduler({
+        cardIds: activeCards.map((c) => c.id),
+        preloadedCards: activeCards,
+        skipHealPaidBills: true,
+      });
+    }
   } catch (err) {
     console.error("[CC Scheduler] onCardTransactionChanged error:", err);
   }
@@ -1387,7 +1490,11 @@ export async function onCardTransactionChanged(sourceId) {
  */
 export async function onStatementPaid(cardId) {
   try {
-    await runCreditCardStatementScheduler();
+    if (cardId) {
+      await runCreditCardStatementScheduler({ cardIds: [cardId] });
+    } else {
+      await runCreditCardStatementScheduler();
+    }
   } catch (err) {
     console.error("[CC Scheduler] onStatementPaid error:", err);
   }

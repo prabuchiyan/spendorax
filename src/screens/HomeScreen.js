@@ -10,6 +10,7 @@ import {
   AppState,
   StyleSheet,
   useWindowDimensions,
+  InteractionManager,
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import Svg, { Circle } from "react-native-svg";
@@ -941,7 +942,10 @@ export default function HomeScreen({ navigation }) {
         return new Date(aDueStr).getTime() - new Date(bDueStr).getTime();
       });
 
-      const summary = await getBillsSummary();
+      const summary = await getBillsSummary({
+        preloadedBills: allBills,
+        skipSync: true,
+      });
 
       dispatch(setBills(currentMonthBills));
 
@@ -1215,19 +1219,33 @@ export default function HomeScreen({ navigation }) {
   ========================================================== */
 
   useEffect(() => {
+    let interactionTask = null;
     const unsubscribe = navigation.addListener("focus", () => {
-      if (refreshIfDateChanged()) {
-        return;
-      }
+      interactionTask?.cancel?.();
+      interactionTask = InteractionManager.runAfterInteractions(() => {
+        if (
+          typeof navigation?.isFocused === "function" &&
+          !navigation.isFocused()
+        ) {
+          return;
+        }
 
-      if (!refreshPendingRef.current) {
-        return;
-      }
+        if (refreshIfDateChanged()) {
+          return;
+        }
 
-      triggerRefresh();
+        if (!refreshPendingRef.current) {
+          return;
+        }
+
+        triggerRefresh();
+      });
     });
 
-    return unsubscribe;
+    return () => {
+      interactionTask?.cancel?.();
+      unsubscribe();
+    };
   }, [navigation, refreshIfDateChanged, triggerRefresh]);
 
   /* ==========================================================
@@ -1278,11 +1296,18 @@ export default function HomeScreen({ navigation }) {
 
   useEffect(() => {
     const off = events.on("transactionsChanged", () => {
+      if (
+        typeof navigation?.isFocused === "function" &&
+        !navigation.isFocused()
+      ) {
+        refreshPendingRef.current = true;
+        return;
+      }
       triggerRefresh();
     });
 
     return () => off();
-  }, [triggerRefresh]);
+  }, [navigation, triggerRefresh]);
 
   /* ==========================================================
      SOURCE CHANGES
@@ -1292,11 +1317,18 @@ export default function HomeScreen({ navigation }) {
     const offSources = events.on("sourcesChanged", () => {
       sourcesVersionRef.current += 1;
       sourcesLoadedRef.current = false;
+      if (
+        typeof navigation?.isFocused === "function" &&
+        !navigation.isFocused()
+      ) {
+        refreshPendingRef.current = true;
+        return;
+      }
       triggerRefresh();
     });
 
     return () => offSources();
-  }, [triggerRefresh]);
+  }, [navigation, triggerRefresh]);
 
   /* ==========================================================
      BILL CHANGES
@@ -1304,11 +1336,18 @@ export default function HomeScreen({ navigation }) {
 
   useEffect(() => {
     const offBills = events.on("billsChanged", () => {
+      if (
+        typeof navigation?.isFocused === "function" &&
+        !navigation.isFocused()
+      ) {
+        refreshPendingRef.current = true;
+        return;
+      }
       triggerRefresh();
     });
 
     return () => offBills();
-  }, [triggerRefresh]);
+  }, [navigation, triggerRefresh]);
 
   /* ==========================================================
      BUDGET CHANGES

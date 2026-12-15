@@ -33,7 +33,12 @@ export default function LoanListScreen({ navigation, route }) {
     direction: route?.params?.direction,
   });
 
+  const hasLoadedRef = useRef(false);
+  const dirtyRef = useRef(false);
+
   async function load() {
+    hasLoadedRef.current = true;
+    dirtyRef.current = false;
     const data = await getLoans();
     dispatch(setLoans(data));
   }
@@ -64,24 +69,38 @@ export default function LoanListScreen({ navigation, route }) {
     load();
 
     const unsub = navigation.addListener("focus", () => {
-      load();
+      if (dirtyRef.current || !hasLoadedRef.current) {
+        load();
+      }
     });
+
+    const refreshOrDefer = () => {
+      const isFocused =
+        typeof navigation?.isFocused === "function"
+          ? navigation.isFocused()
+          : true;
+      if (!isFocused) {
+        dirtyRef.current = true;
+        return;
+      }
+      load();
+    };
 
     const offLoans = events.on("loansChanged", (payload) => {
       if (payload?.action === "recalculate") return;
-      load();
+      refreshOrDefer();
     });
 
     const offPayments = events.on("loanPaymentsChanged", (payload) => {
       if (payload?.action === "recalculate") return;
-      load();
+      refreshOrDefer();
     });
 
     const offTx = events.on("transactionsChanged", (payload) => {
       if (payload?.action === "recalculate" || payload?.action === "unlink") {
         return;
       }
-      load();
+      refreshOrDefer();
     });
 
     return () => {

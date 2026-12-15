@@ -1,3 +1,4 @@
+import { Platform } from "react-native";
 import { executeSql } from "../database/db";
 import { createSource, updateSource } from "./sources";
 import { createTransfer } from "./transactions";
@@ -424,36 +425,73 @@ export async function resolveCreditCardForBill(bill) {
   return null;
 }
 
-export async function refreshCreditCardTotals(cardId) {
-  const card = await getCreditCardById(cardId);
+export async function refreshCreditCardTotals(cardId, options = {}) {
+  const { cardOverride = null, cardTxs = null } = options || {};
+  let card = cardOverride;
+  if (!card) {
+    const cardRes = await executeSql(
+      `SELECT id, name, source_id, credit_limit, outstanding, available_limit, payment_bill_id, status FROM credit_cards WHERE id = ? LIMIT 1`,
+      [cardId],
+    );
+    card = cardRes.rows.length > 0 ? cardRes.rows.item(0) : null;
+  }
   if (!card || !card.source_id) return null;
 
-  const txRes = await executeSql(
-    `SELECT type, amount, is_counted FROM transactions WHERE source_id = ?`,
-    [card.source_id],
-  );
   let outstanding = 0;
-  for (let i = 0; i < txRes.rows.length; i++) {
-    const tx = txRes.rows.item(i);
-    // Include all transactions (including is_counted = 0, i.e. "Not a Spend" and "Not a Income")
-    // because all charges and credits affect credit card outstanding balance.
-    const amount = Number(tx.amount || 0);
-    if (tx.type === "expense") {
-      outstanding += amount;
-    } else if (tx.type === "income") {
-      outstanding -= amount;
+  if (Array.isArray(cardTxs)) {
+    for (let i = 0; i < cardTxs.length; i++) {
+      const tx = cardTxs[i];
+      const amount = Number(tx.amount || 0);
+      if (tx.type === "expense") {
+        outstanding += amount;
+      } else if (tx.type === "income") {
+        outstanding -= amount;
+      }
+    }
+  } else if (Platform.OS !== "web") {
+    const sumRes = await executeSql(
+      `SELECT COALESCE(SUM(CASE WHEN type = 'expense' THEN COALESCE(amount, 0) WHEN type = 'income' THEN -COALESCE(amount, 0) ELSE 0 END), 0) as outstanding
+       FROM transactions
+       WHERE source_id = ?`,
+      [card.source_id],
+    );
+    outstanding = sumRes.rows.length > 0 ? Number(sumRes.rows.item(0).outstanding || 0) : 0;
+  } else {
+    const txRes = await executeSql(
+      `SELECT type, amount FROM transactions WHERE source_id = ?`,
+      [card.source_id],
+    );
+    for (let i = 0; i < txRes.rows.length; i++) {
+      const tx = txRes.rows.item(i);
+      // Include all transactions (including is_counted = 0, i.e. "Not a Spend" and "Not a Income")
+      // because all charges and credits affect credit card outstanding balance.
+      const amount = Number(tx.amount || 0);
+      if (tx.type === "expense") {
+        outstanding += amount;
+      } else if (tx.type === "income") {
+        outstanding -= amount;
+      }
     }
   }
 
   const limit = Number(card.credit_limit || 0);
   const available_limit = limit - outstanding;
 
-  await executeSql(
-    `UPDATE credit_cards SET outstanding = ?, available_limit = ?, updated_at = datetime('now') WHERE id = ?`,
-    [outstanding, available_limit, cardId],
-  );
+  if (
+    Math.abs(Number(card.outstanding || 0) - outstanding) >= 1e-9 ||
+    Math.abs(Number(card.available_limit || 0) - available_limit) >= 1e-9
+  ) {
+    await executeSql(
+      `UPDATE credit_cards SET outstanding = ?, available_limit = ?, updated_at = datetime('now') WHERE id = ?`,
+      [outstanding, available_limit, cardId],
+    );
+  }
 
-  return getCreditCardById(cardId);
+  return {
+    ...card,
+    outstanding,
+    available_limit,
+  };
 }
 
 export async function createCreditCardPayment({
@@ -851,16 +889,24 @@ export async function deleteCreditCard(id) {
   }
 }
 
-export async function syncCreditCardBillAmount(cardId) {
-  let card = await getCreditCardById(cardId);
-  if (!card) return;
+export async function syncCreditCardBillAmount(cardId, cardOverride = null, options = {}) {
+  const { skipEvents = false } = options || {};
+  let card = cardOverride;
+  if (!card) {
+    const cardRes = await executeSql(
+      `SELECT id, name, outstanding, payment_bill_id FROM credit_cards WHERE id = ? LIMIT 1`,
+      [cardId],
+    );
+    card = cardRes.rows.length > 0 ? cardRes.rows.item(0) : null;
+  }
+  if (!card) return false;
 
   // =========================================================
   // FIND / RESTORE CREDIT CARD PAYMENT TEMPLATE
   // =========================================================
 
   if (!card.payment_bill_id) {
-    const billsRes = await executeSql(`SELECT * FROM bills`, []);
+    const billsRes = await executeSql(`SELECT id, deleted_at, is_recurring, notes FROM bills`, []);
 
     for (let i = 0; i < billsRes.rows.length; i++) {
       const b = billsRes.rows.item(i);
@@ -889,49 +935,37 @@ export async function syncCreditCardBillAmount(cardId) {
   }
 
   if (!card.payment_bill_id) {
-    return;
+    return false;
   }
 
   // =========================================================
   // UPDATE ONLY THE CREDIT CARD TEMPLATE
   // =========================================================
-  //
-  // IMPORTANT:
-  // Do NOT update statement bills here.
-  //
-  // Each statement already has its own fixed amount.
-  //
-  // Example:
-  //
-  // Statement 1 = 15,000
-  // Statement 2 = 24,740.42
-  //
-  // They MUST remain those amounts.
-  // =========================================================
-
   const outstanding = Number(card.outstanding || 0);
 
-  await updateBill(card.payment_bill_id, {
-    amount: outstanding,
-  });
+  const tplRes = await executeSql(
+    `SELECT id, amount FROM bills WHERE id = ? LIMIT 1`,
+    [card.payment_bill_id],
+  );
+  if (!tplRes.rows.length) {
+    return false;
+  }
 
-  // =========================================================
-  // DO NOT UPDATE CHILD STATEMENT BILLS
-  // =========================================================
-  //
-  // Previously this function did:
-  //
-  // UPDATE bills
-  // SET amount = outstanding
-  // WHERE parent_bill_id = payment_bill_id
-  //
-  // That is WRONG for multi-cycle statements because it
-  // changes every statement to the combined card outstanding.
-  //
-  // Statement amounts are owned by the statement generator.
-  // =========================================================
+  const currentAmount = Number(tplRes.rows.item(0).amount || 0);
+  if (Math.abs(currentAmount - outstanding) < 1e-9) {
+    return false;
+  }
 
-  return;
+  await executeSql(
+    `UPDATE bills SET amount = ?, updated_at = ? WHERE id = ?`,
+    [outstanding, new Date().toISOString(), card.payment_bill_id],
+  );
+
+  if (!skipEvents) {
+    events.emit("billsChanged");
+  }
+
+  return true;
 }
 
 export async function updateCreditCardStatement(statementId, fields) {

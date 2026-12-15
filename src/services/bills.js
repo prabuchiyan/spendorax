@@ -204,17 +204,100 @@ export function calcBillPaidAmount(linkedTxs) {
   return Math.round(total * 100) / 100;
 }
 
+async function fetchTransactionsByIds(txIds) {
+  const uniqueIds = Array.from(
+    new Set((txIds || []).map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0))
+  );
+  const txMap = new Map();
+  if (uniqueIds.length === 0) return txMap;
+
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(",");
+    const res = await executeSql(
+      `SELECT id, amount, transfer_group_id, type, direction FROM transactions WHERE id IN (${placeholders})`,
+      chunk
+    );
+    for (let j = 0; j < res.rows.length; j++) {
+      const t = res.rows.item(j);
+      txMap.set(Number(t.id), t);
+    }
+  }
+  return txMap;
+}
+
+async function fetchLinksForBillIds(billIds) {
+  const uniqueBillIds = Array.from(
+    new Set((billIds || []).map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0))
+  );
+  if (uniqueBillIds.length === 0) return [];
+
+  if (Platform.OS === "web") {
+    const allLinksRes = await executeSql(`SELECT * FROM bill_linked_transactions`, []);
+    const billIdSet = new Set(uniqueBillIds);
+    return rowsToArray(allLinksRes).filter((l) => billIdSet.has(Number(l.bill_id)));
+  }
+
+  const allLinks = [];
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < uniqueBillIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueBillIds.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => "?").join(",");
+    const res = await executeSql(
+      `SELECT * FROM bill_linked_transactions WHERE bill_id IN (${placeholders})`,
+      chunk
+    );
+    for (let j = 0; j < res.rows.length; j++) {
+      allLinks.push(res.rows.item(j));
+    }
+  }
+  return allLinks;
+}
+
+async function getCreditCardIdForBill(billId) {
+  if (!billId) return null;
+  try {
+    const stmtRes = await executeSql(
+      `SELECT card_id FROM credit_card_statements WHERE bill_id = ? LIMIT 1`,
+      [billId]
+    );
+    if (stmtRes.rows.length > 0 && stmtRes.rows.item(0).card_id != null) {
+      return Number(stmtRes.rows.item(0).card_id);
+    }
+    const billRes = await executeSql(
+      `SELECT parent_bill_id FROM bills WHERE id = ? LIMIT 1`,
+      [billId]
+    );
+    if (billRes.rows.length > 0 && billRes.rows.item(0).parent_bill_id != null) {
+      const parentId = Number(billRes.rows.item(0).parent_bill_id);
+      const ccRes = await executeSql(
+        `SELECT id FROM credit_cards WHERE payment_bill_id = ? LIMIT 1`,
+        [parentId]
+      );
+      if (ccRes.rows.length > 0) {
+        return Number(ccRes.rows.item(0).id);
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
 async function enrichBillsWithPaymentInfo(billsList) {
   if (!billsList || billsList.length === 0) return [];
   try {
-    const allLinksRes = await executeSql(`SELECT * FROM bill_linked_transactions`, []);
-    const allLinks = rowsToArray(allLinksRes);
+    const billIds = billsList.map((b) => Number(b?.id)).filter((id) => Number.isFinite(id) && id > 0);
+    const allLinks = await fetchLinksForBillIds(billIds);
 
-    const allTxsRes = await executeSql(
-      `SELECT id, amount, transfer_group_id, type, direction FROM transactions`,
-      []
-    );
-    const txMap = new Map(rowsToArray(allTxsRes).map((t) => [Number(t.id), t]));
+    const txIds = [];
+    for (const link of allLinks) {
+      if (link?.transaction_id != null) txIds.push(link.transaction_id);
+    }
+    for (const bill of billsList) {
+      if (bill?.linked_transaction_id != null) txIds.push(bill.linked_transaction_id);
+    }
+
+    const txMap = await fetchTransactionsByIds(txIds);
 
     const linksByBill = new Map();
     for (const link of allLinks) {
@@ -549,12 +632,17 @@ export async function getTransferInfoForTransaction(transactionId) {
   }
 }
 
+let _legacyTransferBillLinksCleaned = false;
+
 export async function getBillsForTransaction(transactionId, includeDeleted = true) {
   if (!transactionId) return [];
   try {
-    try {
-      await cleanupDuplicateTransferBillLinks();
-    } catch (cleanErr) { }
+    if (!_legacyTransferBillLinksCleaned) {
+      _legacyTransferBillLinksCleaned = true;
+      try {
+        await cleanupDuplicateTransferBillLinks();
+      } catch (cleanErr) { }
+    }
     // Resolve all transaction IDs in the transfer group if this is a transfer
     let txIds = [transactionId];
     try {
@@ -694,8 +782,9 @@ export async function getBillsForTransaction(transactionId, includeDeleted = tru
  * Clears junction table, updates transaction's bill_id, and synchronizes
  * the bill's payment status, remaining amounts, and any linked statements.
  */
-export async function unlinkBillFromTransaction(billId, transactionId) {
+export async function unlinkBillFromTransaction(billId, transactionId, options = {}) {
   if (!billId || !transactionId) return;
+  const { skipCardScheduler = false, skipEvents = false } = options || {};
 
   // 1. Resolve all transaction IDs in the transfer group (if transfer)
   let txIds = [transactionId];
@@ -738,15 +827,22 @@ export async function unlinkBillFromTransaction(billId, transactionId) {
   // 4. Synchronize bill payment status and statement totals
   await syncBillPaymentStatus(billId);
 
-  // 5. Run scheduler to sync statements and card totals
-  try {
-    await runCreditCardStatementScheduler();
-  } catch (schedErr) {
-    console.warn("[unlinkBillFromTransaction] Scheduler sync warning:", schedErr);
+  // 5. Run scoped scheduler ONLY if this bill belongs to a credit card statement/template
+  if (!skipCardScheduler) {
+    try {
+      const ccId = await getCreditCardIdForBill(billId);
+      if (ccId) {
+        await runCreditCardStatementScheduler({ cardIds: [ccId] });
+      }
+    } catch (schedErr) {
+      console.warn("[unlinkBillFromTransaction] Scheduler sync warning:", schedErr);
+    }
   }
 
-  emitBillsChanged();
-  emit("transactionsChanged");
+  if (!skipEvents) {
+    emitBillsChanged();
+    emit("transactionsChanged");
+  }
 }
 
 /**
@@ -754,8 +850,9 @@ export async function unlinkBillFromTransaction(billId, transactionId) {
  * Adds link to junction table, updates transaction bill_id, and synchronizes
  * bill payment status (partially paid vs fully paid) and credit card statements.
  */
-export async function linkBillToTransaction(billId, transactionId, targetLeg = "expense") {
+export async function linkBillToTransaction(billId, transactionId, targetLeg = "expense", options = {}) {
   if (!billId || !transactionId) return;
+  const { skipCardScheduler = false, skipEvents = false } = options || {};
 
   const now = nowIso();
 
@@ -828,15 +925,22 @@ export async function linkBillToTransaction(billId, transactionId, targetLeg = "
   // 5. Synchronize bill status (partially paid vs fully paid) and statement totals
   await syncBillPaymentStatus(billId);
 
-  // 6. Run credit card scheduler so all statements and balances sync
-  try {
-    await runCreditCardStatementScheduler();
-  } catch (schedErr) {
-    console.warn("[linkBillToTransaction] Scheduler sync warning:", schedErr);
+  // 6. Run scoped credit card scheduler ONLY if this bill belongs to a credit card statement/template
+  if (!skipCardScheduler) {
+    try {
+      const ccId = await getCreditCardIdForBill(billId);
+      if (ccId) {
+        await runCreditCardStatementScheduler({ cardIds: [ccId] });
+      }
+    } catch (schedErr) {
+      console.warn("[linkBillToTransaction] Scheduler sync warning:", schedErr);
+    }
   }
 
-  emitBillsChanged();
-  emit("transactionsChanged");
+  if (!skipEvents) {
+    emitBillsChanged();
+    emit("transactionsChanged");
+  }
 }
 
 /**
@@ -844,10 +948,12 @@ export async function linkBillToTransaction(billId, transactionId, targetLeg = "
  * Allows linking until the complete amount of the bill is paid, supporting multiple transactions.
  * Partially paid bills appear first with remaining amounts.
  */
-export async function getAvailableBillsForTransactionLink(transactionId) {
+export async function getAvailableBillsForTransactionLink(transactionId, preloadedLinkedBills = null) {
   try {
-    // 1. Fetch currently linked bill IDs for this transaction
-    const linkedBills = await getBillsForTransaction(transactionId, true);
+    // 1. Fetch currently linked bill IDs for this transaction (reuse if preloaded)
+    const linkedBills = Array.isArray(preloadedLinkedBills)
+      ? preloadedLinkedBills
+      : await getBillsForTransaction(transactionId, true);
     const linkedBillIds = new Set(linkedBills.map((b) => Number(b.id)));
 
     // 2. Fetch all active bills
@@ -857,15 +963,18 @@ export async function getAvailableBillsForTransactionLink(transactionId) {
     );
     const allBills = rowsToArray(allBillsRes).map(normalizeBill).filter(Boolean);
 
-    // 3. Fetch all junction links & transactions for payment calculation
+    // 3. Fetch junction links & ONLY referenced transactions for payment calculation
     const allLinksRes = await executeSql(`SELECT * FROM bill_linked_transactions`, []);
     const allLinks = rowsToArray(allLinksRes);
 
-    const allTxsRes = await executeSql(
-      `SELECT id, amount, transfer_group_id, type, direction FROM transactions`,
-      []
-    );
-    const txMap = new Map(rowsToArray(allTxsRes).map((t) => [Number(t.id), t]));
+    const referencedTxIds = [];
+    for (const link of allLinks) {
+      if (link?.transaction_id != null) referencedTxIds.push(link.transaction_id);
+    }
+    for (const b of allBills) {
+      if (b?.linked_transaction_id != null) referencedTxIds.push(b.linked_transaction_id);
+    }
+    const txMap = await fetchTransactionsByIds(referencedTxIds);
 
     const linksByBill = new Map();
     for (const link of allLinks) {
@@ -1875,7 +1984,43 @@ export async function getBillSeriesMultiple(templateIds) {
   const result = {};
 
   let links = null;
-  let transactions = null;
+  let linksByBill = null;
+  let txMap = null;
+
+  const templateIdSet = new Set(templateIds.map((id) => Number(id)));
+  const needsPayments = templateIds.some((tid) => {
+    const tpl = normalizedAllBills.find((b) => Number(b.id) === Number(tid));
+    if (!tpl) return false;
+    const isCC =
+      tpl.is_recurring &&
+      typeof tpl.notes === "string" &&
+      tpl.notes.startsWith("Recurring payment template for");
+    return tpl.is_recurring || isCC;
+  });
+
+  if (needsPayments) {
+    const relevantBillIds = [];
+    for (const b of normalizedAllBills) {
+      if (templateIdSet.has(Number(b.id)) || templateIdSet.has(Number(b.parent_bill_id))) {
+        relevantBillIds.push(b.id);
+      }
+    }
+    links = await fetchLinksForBillIds(relevantBillIds);
+    linksByBill = new Map();
+    const txIds = [];
+    for (const l of links) {
+      const bid = Number(l.bill_id);
+      if (!linksByBill.has(bid)) linksByBill.set(bid, []);
+      linksByBill.get(bid).push(l);
+      if (l.transaction_id != null) txIds.push(l.transaction_id);
+    }
+    for (const b of normalizedAllBills) {
+      if (b.linked_transaction_id != null && (templateIdSet.has(Number(b.id)) || templateIdSet.has(Number(b.parent_bill_id)))) {
+        txIds.push(b.linked_transaction_id);
+      }
+    }
+    txMap = await fetchTransactionsByIds(txIds);
+  }
 
   for (const templateId of templateIds) {
     const template = normalizedAllBills.find(
@@ -1896,52 +2041,40 @@ export async function getBillSeriesMultiple(templateIds) {
       continue;
     }
 
-    if (links === null) {
-      links = rowsToArray(
-        await executeSql(`SELECT * FROM bill_linked_transactions`, []),
-      );
-    }
-    if (transactions === null) {
-      transactions = rowsToArray(
-        await executeSql(`SELECT * FROM transactions`, []),
-      );
-    }
-
     const allChildren = normalizedAllBills.filter(
       (r) => Number(r.parent_bill_id) === Number(templateId),
     );
 
+    const enrichSeriesBill = (bill) => {
+      const billLinks = (linksByBill && linksByBill.get(Number(bill.id))) || [];
+      const billTxs = billLinks
+        .map((l) => txMap && txMap.get(Number(l.transaction_id)))
+        .filter(Boolean);
+      const paidAmount = calcBillPaidAmount(billTxs);
+      const billAmount = Number(bill.amount || 0);
+      const roundedPaid = Math.round(paidAmount * 100);
+      const roundedAmount = Math.round(billAmount * 100);
+      const isCompletelyPaid =
+        (roundedAmount > 0 ? roundedPaid >= roundedAmount : roundedPaid > 0) ||
+        bill.status === BILL_STATUS.PAID ||
+        Number(bill.is_paid) === 1;
+      const isPartiallyPaid = roundedPaid > 0 && !isCompletelyPaid;
+      const computed = computeBillStatus(bill, todayStr());
+      return {
+        ...bill,
+        paid_amount: paidAmount,
+        total_paid: paidAmount,
+        remaining_amount: Math.max(0, Math.round(roundedAmount - roundedPaid) / 100),
+        is_partially_paid: isPartiallyPaid,
+        is_completely_paid: isCompletelyPaid,
+        status: isCompletelyPaid ? BILL_STATUS.PAID : (isPartiallyPaid ? "partially_paid" : (computed || bill.status)),
+        is_paid: isCompletelyPaid ? 1 : (isPartiallyPaid ? 0 : bill.is_paid),
+      };
+    };
+
     let enriched = [];
     if (isCCTemplate || !template.recurrence_type) {
-
-      enriched = allChildren.map((bill) => {
-        const billLinks = links.filter(
-          (l) => Number(l.bill_id) === Number(bill.id),
-        );
-        const billTxs = billLinks
-          .map((l) => transactions.find((t) => Number(t.id) === Number(l.transaction_id)))
-          .filter(Boolean);
-        const paidAmount = calcBillPaidAmount(billTxs);
-        const billAmount = Number(bill.amount || 0);
-        const roundedPaid = Math.round(paidAmount * 100);
-        const roundedAmount = Math.round(billAmount * 100);
-        const isCompletelyPaid =
-          (roundedAmount > 0 ? roundedPaid >= roundedAmount : roundedPaid > 0) ||
-          bill.status === BILL_STATUS.PAID ||
-          Number(bill.is_paid) === 1;
-        const isPartiallyPaid = roundedPaid > 0 && !isCompletelyPaid;
-        const computed = computeBillStatus(bill, todayStr());
-        return {
-          ...bill,
-          paid_amount: paidAmount,
-          total_paid: paidAmount,
-          remaining_amount: Math.max(0, Math.round(roundedAmount - roundedPaid) / 100),
-          is_partially_paid: isPartiallyPaid,
-          is_completely_paid: isCompletelyPaid,
-          status: isCompletelyPaid ? BILL_STATUS.PAID : (isPartiallyPaid ? "partially_paid" : (computed || bill.status)),
-          is_paid: isCompletelyPaid ? 1 : (isPartiallyPaid ? 0 : bill.is_paid),
-        };
-      });
+      enriched = allChildren.map(enrichSeriesBill);
     } else {
       const dedupedChildren = deduplicateSeriesChildren(allChildren, template);
       let activeTemplate = template;
@@ -1971,34 +2104,7 @@ export async function getBillSeriesMultiple(templateIds) {
       const series = activeTemplate
         ? [activeTemplate, ...dedupedChildren]
         : [...dedupedChildren];
-      enriched = series.map((bill) => {
-        const billLinks = links.filter(
-          (l) => Number(l.bill_id) === Number(bill.id),
-        );
-        const billTxs = billLinks
-          .map((l) => transactions.find((t) => Number(t.id) === Number(l.transaction_id)))
-          .filter(Boolean);
-        const paidAmount = calcBillPaidAmount(billTxs);
-        const billAmount = Number(bill.amount || 0);
-        const roundedPaid = Math.round(paidAmount * 100);
-        const roundedAmount = Math.round(billAmount * 100);
-        const isCompletelyPaid =
-          (roundedAmount > 0 ? roundedPaid >= roundedAmount : roundedPaid > 0) ||
-          bill.status === BILL_STATUS.PAID ||
-          Number(bill.is_paid) === 1;
-        const isPartiallyPaid = roundedPaid > 0 && !isCompletelyPaid;
-        const computed = computeBillStatus(bill, todayStr());
-        return {
-          ...bill,
-          paid_amount: paidAmount,
-          total_paid: paidAmount,
-          remaining_amount: Math.max(0, Math.round(roundedAmount - roundedPaid) / 100),
-          is_partially_paid: isPartiallyPaid,
-          is_completely_paid: isCompletelyPaid,
-          status: isCompletelyPaid ? BILL_STATUS.PAID : (isPartiallyPaid ? "partially_paid" : (computed || bill.status)),
-          is_paid: isCompletelyPaid ? 1 : (isPartiallyPaid ? 0 : bill.is_paid),
-        };
-      });
+      enriched = series.map(enrichSeriesBill);
     }
 
     result[templateId] = enriched.sort((a, b) =>
@@ -2920,8 +3026,11 @@ function deduplicateBillsForSummary(bills) {
   return deduplicated;
 }
 
-export async function getBillsSummary() {
-  await syncBillStatuses();
+export async function getBillsSummary(options = {}) {
+  const { preloadedBills = null, skipSync = false } = options || {};
+  if (!skipSync && !Array.isArray(preloadedBills)) {
+    await syncBillStatuses();
+  }
   const today = todayStr();
   const now = new Date();
   const year = now.getFullYear();
@@ -2930,7 +3039,9 @@ export async function getBillsSummary() {
   const todayDate = new Date();
 
   // Load the active, current-month bills with payment enrichment (templates and CC templates excluded)
-  const activeBills = await getBillsForCurrentMonth({ status: null, category_id: null });
+  const activeBills = Array.isArray(preloadedBills)
+    ? preloadedBills
+    : await getBillsForCurrentMonth({ status: null, category_id: null });
 
   const thisMonth = activeBills.filter((b) => {
     if (!b.due_date) return false;

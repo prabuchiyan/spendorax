@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   ScrollView,
@@ -11,7 +11,7 @@ import {
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { Snackbar } from "react-native-paper";
 import { getLoanById, unlinkTransactionFromLoan } from "../services/loans";
-import { getTransactions } from "../services/transactions";
+import { getTransactions, getTransactionsByLoanId } from "../services/transactions";
 import events from "../services/events";
 import Card from "../components/Card";
 import calc from "../services/loanCalculations";
@@ -110,11 +110,35 @@ export default function LoanDetailsScreen({ route, navigation }) {
     })();
   }, [id]);
 
+  const hasLoadedTxRef = useRef(false);
+  const dirtyTxRef = useRef(false);
+  const dirtyLoanRef = useRef(false);
+
   useEffect(() => {
     loadLinkedTransactions();
 
+    const unsubFocus = navigation?.addListener?.("focus", () => {
+      if (dirtyLoanRef.current) {
+        dirtyLoanRef.current = false;
+        refresh();
+      }
+      if (dirtyTxRef.current || !hasLoadedTxRef.current) {
+        loadLinkedTransactions();
+      }
+    });
+
+    const isFocusedNow = () =>
+      typeof navigation?.isFocused === "function"
+        ? navigation.isFocused()
+        : true;
+
     const offTx = events.on("transactionsChanged", (payload) => {
       if (payload?.action === "recalculate" || payload?.action === "unlink") {
+        return;
+      }
+
+      if (!isFocusedNow()) {
+        dirtyTxRef.current = true;
         return;
       }
 
@@ -124,6 +148,12 @@ export default function LoanDetailsScreen({ route, navigation }) {
     const offLoans = events.on("loansChanged", (payload) => {
       if (payload?.action === "recalculate") return;
 
+      if (!isFocusedNow()) {
+        dirtyLoanRef.current = true;
+        dirtyTxRef.current = true;
+        return;
+      }
+
       refresh();
       loadLinkedTransactions();
     });
@@ -131,32 +161,34 @@ export default function LoanDetailsScreen({ route, navigation }) {
     const offPayments = events.on("loanPaymentsChanged", (payload) => {
       if (payload?.action === "recalculate") return;
 
+      if (!isFocusedNow()) {
+        dirtyTxRef.current = true;
+        return;
+      }
+
       loadLinkedTransactions();
     });
 
     return () => {
+      unsubFocus && unsubFocus();
       offTx && offTx();
       offLoans && offLoans();
       offPayments && offPayments();
     };
-  }, [id]);
+  }, [id, navigation]);
 
   async function loadLinkedTransactions() {
+    hasLoadedTxRef.current = true;
+    dirtyTxRef.current = false;
+
     if (!id) {
       setLinkedTxs([]);
       return;
     }
 
     try {
-      const txs = await getTransactions(1000000, "Yes");
-
-      const linked = txs.filter((t) => Number(t.loan_id) === Number(id));
-
-      linked.sort(
-        (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime(),
-      );
-
-      setLinkedTxs(linked);
+      const linked = await getTransactionsByLoanId(id);
+      setLinkedTxs(Array.isArray(linked) ? linked : []);
     } catch (error) {
       console.error("Failed to load linked transactions:", error);
       setLinkedTxs([]);

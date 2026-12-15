@@ -1,5 +1,5 @@
 import React, { useEffect, useState, useMemo, useCallback, useRef } from 'react';
-import { View, Text, ScrollView, TouchableOpacity, StyleSheet, ActivityIndicator } from 'react-native';
+import { View, Text, ScrollView, TouchableOpacity, StyleSheet, ActivityIndicator, InteractionManager } from 'react-native';
 import Svg, { Circle } from 'react-native-svg';
 import { getCategories } from '../services/categories';
 import { getTransactionDates, getTransactionsByDateRange } from '../services/transactions';
@@ -259,7 +259,12 @@ export default function SpendAreasDashboard({ route, navigation }) {
   });
   const [refreshKey, setRefreshKey] = useState(0);
 
+  const hasLoadedRef = useRef(false);
+  const dirtyRef = useRef(false);
+
   async function loadInitialData() {
+    hasLoadedRef.current = true;
+    dirtyRef.current = false;
     setIsFetching(true);
     try {
       const [
@@ -300,28 +305,50 @@ export default function SpendAreasDashboard({ route, navigation }) {
 
   useEffect(() => {
     loadInitialData();
+    let interactionTask = null;
     const unsubscribe = navigation.addListener(
       'focus',
       () => {
-        loadInitialData();
-        setRefreshKey(prev => prev + 1);
+        if (hasLoadedRef.current && !dirtyRef.current) {
+          return;
+        }
+        interactionTask?.cancel?.();
+        interactionTask = InteractionManager.runAfterInteractions(() => {
+          if (
+            typeof navigation?.isFocused === 'function' &&
+            !navigation.isFocused()
+          ) {
+            return;
+          }
+          if (dirtyRef.current || !hasLoadedRef.current) {
+            loadInitialData();
+            setRefreshKey(prev => prev + 1);
+          }
+        });
       }
     );
 
-    const offTx = events.on('transactionsChanged', () => {
+    const refreshOrDefer = () => {
+      const isFocused =
+        typeof navigation?.isFocused === 'function' ? navigation.isFocused() : true;
+      if (!isFocused) {
+        dirtyRef.current = true;
+        return;
+      }
       loadInitialData();
       setRefreshKey(prev => prev + 1);
-    });
+    };
 
-    const offCat = events.on('categoriesChanged', () => {
-      loadInitialData();
-      setRefreshKey(prev => prev + 1);
-    });
+    const offTx = events.on('transactionsChanged', refreshOrDefer);
+    const offCat = events.on('categoriesChanged', refreshOrDefer);
+    const offSrc = events.on('sourcesChanged', refreshOrDefer);
 
     return () => {
+      interactionTask?.cancel?.();
       unsubscribe();
       if (typeof offTx === 'function') offTx();
       if (typeof offCat === 'function') offCat();
+      if (typeof offSrc === 'function') offSrc();
     };
   }, [navigation]);
 
