@@ -16,7 +16,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { updateCreditCardStatement } from '../services/creditCards';
-import events from '../services/events';
 import { useTheme } from '../context/ThemeContext';
 import MuiDateTimePicker from '../components/MuiDateTimePicker';
 import { formatCurrency } from '../utils/numberUtils';
@@ -41,11 +40,25 @@ function formatSignedCurrency(amount, prefixSign = false) {
   return formatCurrency(num);
 }
 
+function getSafeButtonColor(hexColor, isDarkMode, fallback) {
+  const hex = String(hexColor || '').replace('#', '').trim();
+  if (!/^[0-9a-fA-F]{6}$/.test(hex)) return fallback;
+  const r = parseInt(hex.slice(0, 2), 16);
+  const g = parseInt(hex.slice(2, 4), 16);
+  const b = parseInt(hex.slice(4, 6), 16);
+  const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  if (isDarkMode && lum < 0.12) return fallback;
+  return hexColor;
+}
+
 export default function CreditCardStatementEditScreen({ route, navigation }) {
   const { isDarkMode, theme } = useTheme();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const { editData } = route?.params || {};
+
+  const parsedInitialOpening = Number(editData?.opening_balance ?? 0);
+  const safeInitialOpening = Number.isFinite(parsedInitialOpening) ? parsedInitialOpening : 0;
 
   const [statementDate, setStatementDate] = useState(
     editData?.statement_date ? toLocalDateKey(String(editData.statement_date).slice(0, 10)) : ''
@@ -55,10 +68,9 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
   );
   const [activeDateField, setActiveDateField] = useState(null); // 'statement' | 'due' | null
 
-  const initialOpeningNum = Number(editData?.opening_balance ?? 0);
-  const [isOpeningNegative, setIsOpeningNegative] = useState(initialOpeningNum < 0);
+  const [isOpeningNegative, setIsOpeningNegative] = useState(safeInitialOpening < 0);
   const [openingBalance, setOpeningBalance] = useState(
-    editData?.opening_balance != null ? String(Math.abs(initialOpeningNum)) : '0'
+    editData?.opening_balance != null ? String(Math.abs(safeInitialOpening)) : '0'
   );
   const [fees, setFees] = useState(editData?.fees != null ? String(editData.fees) : '0');
   const [interest, setInterest] = useState(editData?.interest != null ? String(editData.interest) : '0');
@@ -74,10 +86,9 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
       setDueDate(toLocalDateKey(String(editData.due_date).slice(0, 10)));
     }
     const rawOpening = Number(editData.opening_balance ?? 0);
-    setIsOpeningNegative(Number.isFinite(rawOpening) && rawOpening < 0);
-    setOpeningBalance(
-      editData.opening_balance != null ? String(Math.abs(Number.isFinite(rawOpening) ? rawOpening : 0)) : '0'
-    );
+    const finiteOpening = Number.isFinite(rawOpening) ? rawOpening : 0;
+    setIsOpeningNegative(finiteOpening < 0);
+    setOpeningBalance(editData.opening_balance != null ? String(Math.abs(finiteOpening)) : '0');
     setFees(editData.fees != null ? String(editData.fees) : '0');
     setInterest(editData.interest != null ? String(editData.interest) : '0');
     setRefunds(editData.refunds != null ? String(editData.refunds) : '0');
@@ -85,18 +96,18 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
 
   const isCompact = windowWidth < 360;
   const isCompactHeight = windowHeight < 680;
-  const isTallScreen = windowHeight >= 760;
+  const isTallScreen = windowHeight >= 740;
 
   const layout = useMemo(() => {
     const isWide = windowWidth >= 640;
-    const hPad = isCompact ? 11 : 14;
-    const sectionSpacing = isCompactHeight ? 8 : isTallScreen ? 12 : 10;
-    const rowPadVertical = isCompactHeight ? 8 : isTallScreen ? 12 : 10;
-    const heroPadVertical = isCompactHeight ? 10 : isTallScreen ? 14 : 12;
-    const heroAmountSize = isCompactHeight ? 26 : isTallScreen ? 31 : 28;
-    const avatarSize = isCompactHeight ? 30 : 34;
-    const ctaHeight = isCompactHeight ? 45 : 48;
-    const safeBottom = Math.max(insets?.bottom || 0, isCompactHeight ? 8 : 11);
+    const hPad = isCompact ? 12 : 16;
+    const sectionSpacing = isCompactHeight ? 10 : isTallScreen ? 15 : 12;
+    const rowPadVertical = isCompactHeight ? 10 : isTallScreen ? 15 : 12;
+    const heroPadVertical = isCompactHeight ? 11 : isTallScreen ? 16 : 13;
+    const heroAmountSize = isCompactHeight ? 27 : isTallScreen ? 32 : 29;
+    const avatarSize = isCompactHeight ? 32 : 36;
+    const ctaHeight = isCompactHeight ? 46 : 50;
+    const safeBottom = Math.max(insets?.bottom || 0, isCompactHeight ? 10 : 12);
 
     return {
       isCompact,
@@ -182,9 +193,12 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
   }, [navigation, palette.headerBg, palette.headerBorder, palette.textPrimary]);
 
   const cardTint = editData?.card_color || palette.primary;
+  const ctaButtonColor = getSafeButtonColor(cardTint, isDarkMode, palette.primary);
   const accentReadable = getReadableColor(cardTint, isDarkMode, palette.primary);
   const accentSoftBg = getSoftTint(cardTint, isDarkMode, palette.primarySoft);
-  const accentSoftBorder = isDarkMode ? palette.primaryBorder : getSoftTint(cardTint, false, palette.primaryBorder);
+  const accentSoftBorder = isDarkMode
+    ? palette.primaryBorder
+    : getSoftTint(cardTint, false, palette.primaryBorder);
 
   const purchases = Number(editData?.purchases || 0);
   const minimumDuePercent = Number(editData?.minimum_due_percent || 0);
@@ -216,40 +230,53 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
     (isBillPaid && Math.abs(balanceDelta) < 0.01);
 
   const periodRangeText = useMemo(() => {
-    const startLabel = formatStatementDateLabel(editData?.statement_start);
-    const endLabel = formatStatementDateLabel(editData?.statement_end);
+    const startLabel = formatStatementDateLabel(
+      editData?.statement_start ? String(editData.statement_start).slice(0, 10) : ''
+    );
+    const endLabel = formatStatementDateLabel(
+      editData?.statement_end ? String(editData.statement_end).slice(0, 10) : ''
+    );
     if (startLabel && endLabel) return `${startLabel} – ${endLabel}`;
     return editData?.card_name ? 'Manual Statement Adjustment' : 'Statement Preview';
   }, [editData?.statement_start, editData?.statement_end, editData?.card_name]);
 
-  const breakdownCols = useMemo(
+  const breakdownRows = useMemo(
     () => [
-      {
-        key: 'opening',
-        label: 'Opening',
-        value: formatSignedCurrency(preview.opening),
-        color: preview.opening < 0 ? palette.positive : palette.textPrimary,
-      },
-      {
-        key: 'purchases',
-        label: 'Purchases',
-        value: formatSignedCurrency(preview.purchases, true),
-        color: palette.textPrimary,
-      },
-      {
-        key: 'feesInt',
-        label: 'Fees+Int',
-        value: formatSignedCurrency(preview.feesAndInterest, true),
-        color: preview.feesAndInterest > 0 ? palette.negative : palette.textPrimary,
-      },
-      {
-        key: 'refunds',
-        label: 'Refunds',
-        value: preview.refunds > 0 ? `-${formatCurrency(preview.refunds)}` : formatCurrency(0),
-        color: preview.refunds > 0 ? palette.positive : palette.textPrimary,
-      },
+      [
+        {
+          key: 'opening',
+          label: 'Opening Balance',
+          value: formatSignedCurrency(preview.opening),
+          color: preview.opening < 0 ? palette.positive : palette.textPrimary,
+        },
+        {
+          key: 'purchases',
+          label: 'Purchases & Debits',
+          value: formatSignedCurrency(preview.purchases, true),
+          color: palette.textPrimary,
+        },
+      ],
+      [
+        {
+          key: 'feesInt',
+          label: 'Fees & Interest',
+          value: formatSignedCurrency(preview.feesAndInterest, true),
+          color: preview.feesAndInterest > 0 ? palette.negative : palette.textPrimary,
+        },
+        {
+          key: 'refunds',
+          label: 'Refunds',
+          value: preview.refunds > 0 ? `-${formatCurrency(preview.refunds)}` : formatCurrency(0),
+          color: preview.refunds > 0 ? palette.positive : palette.textPrimary,
+        },
+      ],
     ],
     [preview, palette]
+  );
+
+  const activePickerInitialDate = useMemo(
+    () => parseLocalDateOnly(activeDateField === 'due' ? dueDate : statementDate) || new Date(),
+    [activeDateField, dueDate, statementDate]
   );
 
   const handleOpeningBalanceChange = (text) => {
@@ -283,7 +310,6 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
 
       if (editData && editData.id) {
         await updateCreditCardStatement(editData.id, payload);
-        events.emit('statementChanged');
       }
       navigation.goBack();
     } catch (error) {
@@ -332,9 +358,6 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
     },
   ];
 
-  const activePickerInitialDate =
-    parseLocalDateOnly(activeDateField === 'due' ? dueDate : statementDate) || new Date();
-
   return (
     <KeyboardAvoidingView
       style={[styles.container, { backgroundColor: palette.bg }]}
@@ -353,13 +376,13 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
             styles.scrollBody,
             {
               paddingHorizontal: layout.hPad,
-              paddingTop: layout.isCompactHeight ? 8 : 10,
-              paddingBottom: 12,
+              paddingTop: layout.isCompactHeight ? 10 : 14,
+              paddingBottom: 14,
             },
             layout.isWide && styles.wideContainer,
           ]}
         >
-          {/* 1. COMPACT LIVE STATEMENT BALANCE HERO & INLINE CALCULATION PREVIEW */}
+          {/* 1. LIVE STATEMENT BALANCE HERO + 2x2 READABLE CALCULATION GRID */}
           <View
             style={[
               styles.heroAmountCard,
@@ -384,7 +407,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                   style={[styles.heroEyebrow, { color: accentReadable }]}
                 >
                   {editData?.card_name
-                    ? `${String(editData.card_name).toUpperCase()} · BALANCE`
+                    ? `${String(editData.card_name).toUpperCase()} · STATEMENT`
                     : 'NEW STATEMENT BALANCE'}
                 </Text>
               </View>
@@ -438,7 +461,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
               <Text
                 numberOfLines={1}
                 adjustsFontSizeToFit
-                minimumFontScale={0.72}
+                minimumFontScale={0.75}
                 style={[
                   styles.heroBalanceText,
                   {
@@ -453,7 +476,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
               <View style={styles.heroMetaRight}>
                 {preview.minimumDue > 0 && (
                   <Text numberOfLines={1} style={[styles.heroSubValue, { color: palette.textSecondary }]}>
-                    Min {formatCurrency(preview.minimumDue)}
+                    Min Due {formatCurrency(preview.minimumDue)}
                   </Text>
                 )}
                 <Text numberOfLines={1} style={[styles.heroPeriodText, { color: palette.textSecondary }]}>
@@ -462,7 +485,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
               </View>
             </View>
 
-            {/* 1-Row Inline Calculation Strip */}
+            {/* 2x2 Breakdown Grid — full space for every label & amount */}
             <View
               style={[
                 styles.overviewCard,
@@ -472,42 +495,53 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                 },
               ]}
             >
-              {breakdownCols.map((col, idx) => (
-                <React.Fragment key={col.key}>
-                  {idx > 0 && <View style={[styles.kpiDivider, { backgroundColor: palette.divider }]} />}
-                  <View style={styles.overviewKpiCol}>
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.overviewKpiLabel, { color: palette.textSecondary }]}
-                    >
-                      {col.label}
-                    </Text>
-                    <Text
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
-                      minimumFontScale={0.7}
-                      style={[styles.overviewKpiValue, { color: col.color }]}
-                    >
-                      {col.value}
-                    </Text>
+              {breakdownRows.map((rowPair, rowIdx) => (
+                <React.Fragment key={`row-${rowIdx}`}>
+                  {rowIdx > 0 && (
+                    <View style={[styles.overviewGridHDivider, { backgroundColor: palette.divider }]} />
+                  )}
+                  <View style={styles.overviewGridRow}>
+                    {rowPair.map((col, colIdx) => (
+                      <React.Fragment key={col.key}>
+                        {colIdx > 0 && (
+                          <View style={[styles.kpiDivider, { backgroundColor: palette.divider }]} />
+                        )}
+                        <View style={styles.overviewGridCell}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.overviewKpiLabel, { color: palette.textSecondary }]}
+                          >
+                            {col.label}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
+                            minimumFontScale={0.8}
+                            style={[styles.overviewKpiValue, { color: col.color }]}
+                          >
+                            {col.value}
+                          </Text>
+                        </View>
+                      </React.Fragment>
+                    ))}
                   </View>
                 </React.Fragment>
               ))}
             </View>
           </View>
 
-          {/* 2. SINGLE INSET-GROUPED FORM CARD */}
+          {/* 2. BILLING DATES CARD (Full width per column — zero label truncation) */}
           <View
             style={[
               styles.groupedCard,
               {
                 backgroundColor: palette.cardBg,
                 borderColor: palette.cardBorder,
+                marginBottom: layout.sectionSpacing,
               },
               !isDarkMode && styles.cardShadowLight,
             ]}
           >
-            {/* Row 1: Side-by-side Statement Date & Due Date */}
             <View style={styles.splitRow}>
               {dateFields.map((df, idx) => {
                 const formatted = formatStatementDateLabel(df.value);
@@ -522,22 +556,23 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                       onPress={() => openDatePicker(df.key)}
                       style={[styles.splitDateCell, { paddingVertical: layout.rowPadVertical }]}
                     >
-                      <View
-                        style={[
-                          styles.smallAvatar,
-                          { backgroundColor: accentSoftBg },
-                        ]}
-                      >
-                        <MaterialCommunityIcons name={df.icon} size={16} color={accentReadable} />
-                      </View>
-                      <View style={styles.splitTextCol}>
-                        <Text numberOfLines={1} style={[styles.fieldLabel, { color: palette.textSecondary }]}>
-                          {df.label}
-                        </Text>
+                      <View style={styles.dateTopRow}>
                         <Text
                           numberOfLines={1}
                           adjustsFontSizeToFit
-                          minimumFontScale={0.8}
+                          minimumFontScale={0.85}
+                          style={[styles.fieldLabel, { color: palette.textSecondary, marginBottom: 0 }]}
+                        >
+                          {df.label}
+                        </Text>
+                        <MaterialCommunityIcons name="pencil-outline" size={14} color={accentReadable} />
+                      </View>
+                      <View style={styles.dateValueRow}>
+                        <MaterialCommunityIcons name={df.icon} size={17} color={accentReadable} />
+                        <Text
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.85}
                           style={[
                             styles.dateValueText,
                             { color: formatted ? palette.textPrimary : palette.textMuted },
@@ -546,16 +581,25 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                           {formatted || 'Select Date'}
                         </Text>
                       </View>
-                      <MaterialCommunityIcons name="pencil-outline" size={14} color={accentReadable} />
                     </TouchableOpacity>
                   </React.Fragment>
                 );
               })}
             </View>
+          </View>
 
-            <View style={[styles.fullDivider, { backgroundColor: palette.divider }]} />
-
-            {/* Row 2: Opening Balance (with -/+ sign toggle for negative balances) */}
+          {/* 3. STATEMENT ADJUSTMENTS CARD */}
+          <View
+            style={[
+              styles.groupedCard,
+              {
+                backgroundColor: palette.cardBg,
+                borderColor: palette.cardBorder,
+              },
+              !isDarkMode && styles.cardShadowLight,
+            ]}
+          >
+            {/* Opening Balance */}
             <View style={[styles.singleRowPad, { paddingVertical: layout.rowPadVertical }]}>
               <View
                 style={[
@@ -568,7 +612,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
               >
                 <MaterialCommunityIcons
                   name="scale-balance"
-                  size={17}
+                  size={18}
                   color={isOpeningNegative ? palette.positive : accentReadable}
                 />
               </View>
@@ -595,7 +639,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                   >
                     <MaterialCommunityIcons
                       name={isOpeningNegative ? 'minus-circle-outline' : 'plus-circle-outline'}
-                      size={12}
+                      size={13}
                       color={isOpeningNegative ? palette.positive : palette.textSecondary}
                     />
                     <Text
@@ -648,14 +692,14 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                   disabled={saving}
                   hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 >
-                  <MaterialCommunityIcons name="close-circle" size={17} color={palette.textMuted} />
+                  <MaterialCommunityIcons name="close-circle" size={18} color={palette.textMuted} />
                 </TouchableOpacity>
               )}
             </View>
 
             <View style={[styles.fullDivider, { backgroundColor: palette.divider }]} />
 
-            {/* Row 3: Side-by-side Fees & Interest */}
+            {/* Side-by-side Fees & Interest */}
             <View style={styles.splitRow}>
               {feeInterestFields.map((field, idx) => (
                 <React.Fragment key={field.key}>
@@ -694,7 +738,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
 
             <View style={[styles.fullDivider, { backgroundColor: palette.divider }]} />
 
-            {/* Row 4: Refunds */}
+            {/* Refunds */}
             <View style={[styles.singleRowPad, { paddingVertical: layout.rowPadVertical }]}>
               <View
                 style={[
@@ -703,7 +747,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                   { backgroundColor: palette.positiveBg },
                 ]}
               >
-                <MaterialCommunityIcons name="cash-refund" size={17} color={palette.positive} />
+                <MaterialCommunityIcons name="cash-refund" size={18} color={palette.positive} />
               </View>
 
               <View style={styles.rowContent}>
@@ -740,7 +784,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                   disabled={saving}
                   hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 >
-                  <MaterialCommunityIcons name="close-circle" size={17} color={palette.textMuted} />
+                  <MaterialCommunityIcons name="close-circle" size={18} color={palette.textMuted} />
                 </TouchableOpacity>
               )}
             </View>
@@ -768,8 +812,8 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                 styles.primarySaveBtn,
                 {
                   height: layout.ctaHeight,
-                  backgroundColor: cardTint,
-                  shadowColor: cardTint,
+                  backgroundColor: ctaButtonColor,
+                  shadowColor: ctaButtonColor,
                 },
                 saving && { opacity: 0.7 },
               ]}
@@ -837,16 +881,16 @@ const styles = StyleSheet.create({
 
   /* 1. Hero Statement Preview Card */
   heroAmountCard: {
-    borderRadius: 16,
+    borderRadius: 18,
     borderWidth: 1,
-    paddingHorizontal: 14,
+    paddingHorizontal: 15,
   },
   heroHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
-    marginBottom: 4,
+    marginBottom: 6,
   },
   heroTitleLeft: {
     flexDirection: 'row',
@@ -856,7 +900,7 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   heroEyebrow: {
-    fontSize: 10.5,
+    fontSize: 11,
     fontWeight: '800',
     letterSpacing: 0.6,
   },
@@ -879,7 +923,7 @@ const styles = StyleSheet.create({
   },
   statusPill: {
     borderRadius: 999,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 2.5,
   },
   statusPillText: {
@@ -892,7 +936,7 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
     justifyContent: 'space-between',
     gap: 10,
-    marginBottom: 8,
+    marginBottom: 10,
   },
   heroBalanceText: {
     fontWeight: '900',
@@ -905,45 +949,49 @@ const styles = StyleSheet.create({
     minWidth: 0,
   },
   heroSubValue: {
-    fontSize: 11,
+    fontSize: 11.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
   heroPeriodText: {
-    fontSize: 10.5,
+    fontSize: 11,
     fontWeight: '600',
-    marginTop: 1,
+    marginTop: 2,
   },
   overviewCard: {
+    borderRadius: 13,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  overviewGridRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderRadius: 12,
-    borderWidth: 1,
-    paddingVertical: 7,
-    paddingHorizontal: 4,
   },
-  overviewKpiCol: {
+  overviewGridHDivider: {
+    height: 1,
+  },
+  overviewGridCell: {
     flex: 1,
-    alignItems: 'center',
-    paddingHorizontal: 3,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
     minWidth: 0,
   },
   kpiDivider: {
     width: 1,
-    height: 22,
+    alignSelf: 'stretch',
   },
   overviewKpiLabel: {
-    fontSize: 9.5,
+    fontSize: 10.5,
     fontWeight: '600',
   },
   overviewKpiValue: {
-    fontSize: 12,
+    fontSize: 13.5,
     fontWeight: '800',
-    marginTop: 1,
+    marginTop: 2,
     fontVariant: ['tabular-nums'],
   },
 
-  /* 2. Single Inset-Grouped Card */
+  /* 2. Inset-Grouped Cards */
   groupedCard: {
     borderRadius: 18,
     borderWidth: 1,
@@ -959,18 +1007,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     flexShrink: 0,
   },
-  smallAvatar: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    justifyContent: 'center',
-    alignItems: 'center',
-    flexShrink: 0,
-  },
   rowContent: {
     flex: 1,
     minWidth: 0,
-    marginLeft: 11,
+    marginLeft: 12,
     marginRight: 6,
   },
   labelWithBadgeRow: {
@@ -978,20 +1018,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
-    marginBottom: 2,
+    marginBottom: 3,
   },
   fieldLabel: {
-    fontSize: 10,
+    fontSize: 10.5,
     fontWeight: '700',
     letterSpacing: 0.5,
-    marginBottom: 2,
+    marginBottom: 3,
   },
   signTogglePill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
     paddingHorizontal: 8,
-    paddingVertical: 2,
+    paddingVertical: 2.5,
     borderRadius: 999,
     borderWidth: 1,
   },
@@ -1004,21 +1044,34 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   currencyAffix: {
-    fontSize: 16,
+    fontSize: 17,
     fontWeight: '800',
     marginRight: 4,
   },
   rowInput: {
     flex: 1,
     minWidth: 0,
-    fontSize: 16,
+    fontSize: 17,
     fontWeight: '700',
     padding: 0,
     margin: 0,
   },
+  dateTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 6,
+    marginBottom: 5,
+  },
+  dateValueRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
   dateValueText: {
-    fontSize: 13.5,
+    fontSize: 15,
     fontWeight: '700',
+    flexShrink: 1,
   },
   tabularNum: {
     fontVariant: ['tabular-nums'],
@@ -1030,17 +1083,11 @@ const styles = StyleSheet.create({
   splitRow: {
     flexDirection: 'row',
     alignItems: 'stretch',
-    paddingHorizontal: 12,
+    paddingHorizontal: 14,
   },
   splitDateCell: {
     flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    minWidth: 0,
-  },
-  splitTextCol: {
-    flex: 1,
+    justifyContent: 'center',
     minWidth: 0,
   },
   splitCell: {
@@ -1049,8 +1096,8 @@ const styles = StyleSheet.create({
   },
   verticalDivider: {
     width: 1,
-    marginHorizontal: 10,
-    marginVertical: 8,
+    marginHorizontal: 12,
+    marginVertical: 10,
   },
 
   /* 3. Always-Pinned Bottom Action Bar */
@@ -1073,7 +1120,7 @@ const styles = StyleSheet.create({
     gap: 7,
   },
   primarySaveBtnText: {
-    fontSize: 15.5,
+    fontSize: 16,
     fontWeight: '800',
     color: '#FFFFFF',
     letterSpacing: 0.2,

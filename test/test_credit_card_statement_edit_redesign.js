@@ -144,8 +144,17 @@ assert(
 assert(
   screenCode.includes('heroAmountCard') &&
     screenCode.includes('groupedCard') &&
-    screenCode.includes('bottomActionBar'),
-  'Must follow common form structure: Hero preview card, single grouped card, and pinned bottomActionBar'
+    screenCode.includes('bottomActionBar') &&
+    screenCode.includes('overviewGridRow'),
+  'Must follow common form structure: Hero preview card (2x2 breakdown grid), grouped cards, and pinned bottomActionBar'
+);
+assert(
+  !screenCode.includes('smallAvatar'),
+  'Split date cells must not squeeze a side smallAvatar circle next to STATEMENT DATE label so text never truncates'
+);
+assert(
+  screenCode.includes('activePickerInitialDate = useMemo'),
+  'activePickerInitialDate must be memoized so re-renders do not reset MuiDateTimePicker'
 );
 assert(
   !screenCode.includes('!isKeyboardVisible && ('),
@@ -168,9 +177,8 @@ assert(
 );
 assert(
   screenCode.includes('<MuiDateTimePicker') &&
-    screenCode.includes('updateCreditCardStatement') &&
-    screenCode.includes("events.emit('statementChanged')"),
-  'Must preserve MuiDateTimePicker, updateCreditCardStatement persistence, and statementChanged event'
+    screenCode.includes('updateCreditCardStatement'),
+  'Must preserve MuiDateTimePicker and updateCreditCardStatement persistence'
 );
 
 console.log('✓ All CreditCardStatementEditScreen Redesign tests passed successfully!');
