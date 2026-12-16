@@ -33,14 +33,15 @@ assert(screenContent.includes('isDarkMode'), 'ReportsScreen must adapt colors cl
 assert(!screenContent.includes("backgroundColor: '#F6F8FF'"), 'Must remove hardcoded light-only page background');
 assert(!screenContent.includes("backgroundColor: 'rgba(255,255,255,0.85)'"), 'Must remove hardcoded light floating buttons');
 assert(screenContent.includes('useBalanceVisibility()'), 'ReportsScreen must support balance visibility toggle');
-assert(screenContent.includes('CASHFLOW'), 'ReportsScreen must display interactive Cashflow Overview hero section');
-assert(screenContent.includes('Income vs Expense Trend'), 'ReportsScreen must display upgraded trend chart card');
-assert(screenContent.includes('Savings Rate:'), 'Cashflow card must display savings rate when income > 0');
+assert(screenContent.includes('MONEY BALANCE') && screenContent.includes('TOTAL BALANCE'), 'ReportsScreen must display plain-English Money Balance hero section');
+assert(screenContent.includes('Money In vs Spent'), 'ReportsScreen must display plain-English Money In vs Spent chart card');
+assert(screenContent.includes('Saved') && screenContent.includes('Spent More'), 'ReportsScreen status badge must use simple Saved / Spent More labels');
+assert(!screenContent.includes('CASHFLOW') && !screenContent.includes('Deficit') && !screenContent.includes('Savings Rate:'), 'ReportsScreen must avoid accounting jargon like Cashflow, Deficit, or Savings Rate');
 
 // 4. Fixed Filter Pill spacing ("Filtering: Nov '26Clear Filter" bug) & interactive controls
-assert(screenContent.includes('clearFilterPill'), 'Period filter banner must use separated Clear Filter pill');
-assert(screenContent.includes('FLOW_FILTERS'), 'Must provide All / Expenses / Income category filters');
-assert(screenContent.includes('SORT_MODES'), 'Must provide Top Spend / Name A-Z sort modes');
+assert(screenContent.includes('clearFilterPill') && screenContent.includes('Show All'), 'Period filter banner must use separated Show All pill');
+assert(screenContent.includes('FLOW_FILTERS'), 'Must provide All / Spent / Money In category filters');
+assert(screenContent.includes('SORT_MODES'), 'Must provide Highest / A to Z sort modes');
 assert(screenContent.includes("navigate('CategoriesDetails'"), 'Tapping a category row must still navigate to CategoriesDetails');
 
 // 5. Daily & Weekly readable 2-line chart labels, dateUtils 'daily' fix, and zero-value bar separation

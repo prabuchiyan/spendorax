@@ -4,9 +4,9 @@ import {
   Text,
   Modal,
   TouchableOpacity,
+  Pressable,
   ScrollView,
   StyleSheet,
-  TouchableWithoutFeedback,
   ActivityIndicator,
 } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
@@ -40,21 +40,21 @@ export default function SmartNotepadMonthPickerModal({
     <Modal
       visible={visible}
       transparent
+      statusBarTranslucent
       animationType="fade"
       onRequestClose={onClose}
     >
-      <TouchableWithoutFeedback onPress={onClose}>
-        <View style={styles.backdrop}>
-          <TouchableWithoutFeedback>
-            <View
-              style={[
-                styles.card,
-                {
-                  backgroundColor: isDarkMode ? '#1E232E' : '#FFFFFF',
-                  borderColor: isDarkMode ? '#2E384D' : '#E2E8F0',
-                },
-              ]}
-            >
+      <View style={styles.backdrop}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+        <View
+          style={[
+            styles.card,
+            {
+              backgroundColor: isDarkMode ? '#1E232E' : '#FFFFFF',
+              borderColor: isDarkMode ? '#2E384D' : '#E2E8F0',
+            },
+          ]}
+        >
               {/* Header */}
               <View style={styles.header}>
                 <View style={styles.headerTitleRow}>
@@ -85,7 +85,12 @@ export default function SmartNotepadMonthPickerModal({
                   </Text>
                 </View>
               ) : (
-                <ScrollView style={styles.listContainer} showsVerticalScrollIndicator={false}>
+                <ScrollView
+                  style={styles.listContainer}
+                  showsVerticalScrollIndicator={false}
+                  nestedScrollEnabled
+                  keyboardShouldPersistTaps="handled"
+                >
                   {/* Option: Import All */}
                   {months.length > 0 && onSelectAll && (
                     <TouchableOpacity
@@ -101,7 +106,8 @@ export default function SmartNotepadMonthPickerModal({
                         onSelectAll();
                         onClose();
                       }}
-                      activeOpacity={0.7}
+                      activeOpacity={0.75}
+                      delayPressIn={50}
                     >
                       <View style={styles.monthItemLeft}>
                         <MaterialCommunityIcons
@@ -146,7 +152,8 @@ export default function SmartNotepadMonthPickerModal({
                           onSelectMonth(m);
                           onClose();
                         }}
-                        activeOpacity={0.7}
+                        activeOpacity={0.75}
+                        delayPressIn={50}
                       >
                         <View style={styles.monthItemLeft}>
                           <MaterialCommunityIcons
@@ -182,10 +189,8 @@ export default function SmartNotepadMonthPickerModal({
               >
                 <Text style={[styles.closeButtonText, { color: theme.textPrimary }]}>Close</Text>
               </TouchableOpacity>
-            </View>
-          </TouchableWithoutFeedback>
         </View>
-      </TouchableWithoutFeedback>
+      </View>
     </Modal>
   );
 }
@@ -240,6 +245,7 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   listContainer: {
+    flexShrink: 1,
     maxHeight: 320,
     marginBottom: 16,
   },

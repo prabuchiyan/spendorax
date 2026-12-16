@@ -23,13 +23,20 @@ import {
   skipBill,
   deleteBill,
   softDeleteBillOccurrence,
+  linkAdditionalTransaction,
 } from '../services/bills';
 import { getCategories } from '../services/categories';
-import { BILL_STATUS, formatDueDate, getPreferredBillOccurrence } from '../services/billUtils';
+import {
+  BILL_STATUS,
+  canBillBeMarkedPaid,
+  formatDueDate,
+  getPreferredBillOccurrence,
+} from '../services/billUtils';
 import BillSummaryBar from '../components/BillSummaryBar';
 import BillCard from '../components/BillCard';
 import BillCalendarView from '../components/BillCalendarView';
 import BillForm from '../components/BillForm';
+import LinkTransactionModal from '../components/LinkTransactionModal';
 import SkipBillModal from '../components/SkipBillModal';
 import DeleteBillModal from '../components/DeleteBillModal';
 import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
@@ -103,6 +110,7 @@ export default function BillsScreen({ navigation }) {
   const [paymentSourceSearch, setPaymentSourceSearch] = useState('');
   const [selectedPaymentBill, setSelectedPaymentBill] = useState(null);
   const [selectedCreditCard, setSelectedCreditCard] = useState(null);
+  const [linkTarget, setLinkTarget] = useState(null);
 
   const scrollRef = useRef(null);
 
@@ -268,6 +276,17 @@ export default function BillsScreen({ navigation }) {
           ...preferred,
           _noDueDate: preferred._noDueDate === true || !preferred.due_date,
           _templateId: bill._templateId || templateId,
+          _templateRecurrenceType:
+            preferred._templateRecurrenceType ||
+            bill._templateRecurrenceType ||
+            bill.recurrence_type ||
+            null,
+          _templateAnchorDate:
+            preferred._templateAnchorDate ||
+            bill._templateAnchorDate ||
+            bill.recurrence_effective_date ||
+            bill.due_date ||
+            null,
           _displayOccurrenceId: preferred.id,
           _displayOccurrence: preferred,
           _isRecurringSeries: true,
@@ -475,6 +494,23 @@ export default function BillsScreen({ navigation }) {
     }
   };
 
+  const handleOpenLink = (bill) => {
+    const actualBill = bill._displayOccurrence?.id ? bill._displayOccurrence : bill;
+    setLinkTarget(actualBill);
+  };
+
+  const handleLinkTransaction = async (tx) => {
+    if (!linkTarget?.id || !tx?.id) return;
+    try {
+      await linkAdditionalTransaction(linkTarget.id, tx.id);
+      setLinkTarget(null);
+      await load();
+    } catch (e) {
+      console.error('handleLinkTransaction error:', e);
+      Alert.alert('Error', 'Unable to link transaction to this bill.');
+    }
+  };
+
   function handleSkip(bill) {
     const actualBill = bill._displayOccurrence?.id ? bill._displayOccurrence : bill;
     setSkipTarget(actualBill);
@@ -548,6 +584,7 @@ export default function BillsScreen({ navigation }) {
         category={categoriesMap[item.category_id]}
         onPress={openDetail}
         onMarkPaid={handleMarkPaid}
+        onLink={handleOpenLink}
         onOpenActions={setActionSheetBill}
       />
     );
@@ -1022,7 +1059,8 @@ export default function BillsScreen({ navigation }) {
               const isSkipped = target.status === 'skipped';
               const canEdit = !target._isCreditCardParent && !isCreditCardBill(target);
               const canSkip = !isPaid && !isSkipped && !target._isCreditCardParent;
-              const canPay = !isPaid && !isSkipped;
+              const canPay = !isPaid && !isSkipped && canBillBeMarkedPaid(target);
+              const canLink = !target._isCreditCardParent;
 
               return (
                 <View style={{ maxHeight }}>
@@ -1261,6 +1299,46 @@ export default function BillsScreen({ navigation }) {
                           </Text>
                         </View>
                         <Feather name="chevron-right" size={18} color={palette.positive} />
+                      </TouchableOpacity>
+                    )}
+
+                    {canLink && (
+                      <TouchableOpacity
+                        activeOpacity={0.8}
+                        onPress={() => {
+                          setActionSheetBill(null);
+                          handleOpenLink(target);
+                        }}
+                        style={[
+                          styles.sheetHistoryRow,
+                          {
+                            backgroundColor: !canPay && !isPaid && !isSkipped ? palette.positiveBg : palette.surfaceSubtle,
+                            borderColor: !canPay && !isPaid && !isSkipped ? palette.positiveBorder : palette.cardBorder,
+                            marginBottom: 8,
+                          },
+                        ]}
+                      >
+                        <View
+                          style={[
+                            styles.sheetHistoryIcon,
+                            { backgroundColor: palette.primarySoft },
+                          ]}
+                        >
+                          <MaterialCommunityIcons
+                            name="link-variant"
+                            size={18}
+                            color={palette.primary}
+                          />
+                        </View>
+                        <View style={styles.sheetHistoryTextWrap}>
+                          <Text style={[styles.sheetHistoryTitle, { color: palette.textPrimary }]}>
+                            Link Payment Transaction
+                          </Text>
+                          <Text style={[styles.sheetHistorySub, { color: palette.textSecondary }]}>
+                            Attach an existing expense record
+                          </Text>
+                        </View>
+                        <Feather name="chevron-right" size={18} color={palette.textMuted} />
                       </TouchableOpacity>
                     )}
 
@@ -1641,6 +1719,16 @@ export default function BillsScreen({ navigation }) {
             setIsDeleting(false);
           }
         }}
+      />
+
+      {/* LINK TRANSACTION MODAL */}
+      <LinkTransactionModal
+        visible={Boolean(linkTarget)}
+        bill={linkTarget}
+        palette={palette}
+        isDarkMode={isDarkMode}
+        onLink={handleLinkTransaction}
+        onClose={() => setLinkTarget(null)}
       />
 
       {/* SKIP BILL MODAL */}

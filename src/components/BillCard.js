@@ -8,6 +8,7 @@ import {
 } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import {
+  canBillBeMarkedPaid,
   formatDueDate,
   formatCurrency,
 } from '../services/billUtils';
@@ -19,6 +20,7 @@ function BillCard({
   category,
   onPress,
   onMarkPaid,
+  onLink,
   onOpenActions,
   onToggleExpand,
   isDarkMode: propIsDark,
@@ -58,6 +60,10 @@ function BillCard({
         skippedAccent: '#64748B',
         skippedBg: '#1E293B',
         skippedText: '#94A3B8',
+
+        linkBg: 'rgba(59, 130, 246, 0.16)',
+        linkBorder: 'rgba(96, 165, 250, 0.35)',
+        linkText: '#93C5FD',
       }
     : {
         cardBg: theme?.cardBg || '#FFFFFF',
@@ -90,6 +96,10 @@ function BillCard({
         skippedAccent: '#94A3B8',
         skippedBg: '#F1F5F9',
         skippedText: '#64748B',
+
+        linkBg: '#EFF6FF',
+        linkBorder: '#BFDBFE',
+        linkText: '#2563EB',
       };
 
   const roundedPaid = Math.round(Number(bill.paid_amount || bill.total_paid || 0) * 100);
@@ -108,6 +118,7 @@ function BillCard({
       Boolean(bill.is_partially_paid) ||
       (roundedPaid > 0 && roundedPaid < roundedAmount));
   const isSkipped = status === 'skipped';
+  const canPayNow = !isPaid && !isSkipped && canBillBeMarkedPaid(bill);
 
   const now = new Date();
   const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(
@@ -303,7 +314,7 @@ function BillCard({
                 color={palette.textSecondary}
               />
             </TouchableOpacity>
-          ) : isOverdue && typeof onMarkPaid === 'function' ? (
+          ) : !isPaid && !isSkipped && canPayNow && isOverdue && typeof onMarkPaid === 'function' ? (
             <TouchableOpacity
               activeOpacity={0.85}
               onPress={(e) => {
@@ -315,7 +326,7 @@ function BillCard({
               <Text style={styles.payNowBtnText}>Pay Now</Text>
               <MaterialCommunityIcons name="arrow-right" size={14} color="#FFFFFF" />
             </TouchableOpacity>
-          ) : !isPaid && !isSkipped && typeof onMarkPaid === 'function' ? (
+          ) : !isPaid && !isSkipped && canPayNow && typeof onMarkPaid === 'function' ? (
             <TouchableOpacity
               activeOpacity={0.85}
               onPress={(e) => {
@@ -326,6 +337,24 @@ function BillCard({
             >
               <Text style={styles.payNowBtnText}>Pay</Text>
               <MaterialCommunityIcons name="check" size={14} color="#FFFFFF" />
+            </TouchableOpacity>
+          ) : !isPaid && !isSkipped && !canPayNow && typeof onLink === 'function' ? (
+            <TouchableOpacity
+              activeOpacity={0.85}
+              onPress={(e) => {
+                e?.stopPropagation?.();
+                onLink(bill);
+              }}
+              style={[
+                styles.linkBtn,
+                {
+                  backgroundColor: palette.linkBg,
+                  borderColor: palette.linkBorder,
+                },
+              ]}
+            >
+              <MaterialCommunityIcons name="link-variant" size={13} color={palette.linkText} />
+              <Text style={[styles.linkBtnText, { color: palette.linkText }]}>Link</Text>
             </TouchableOpacity>
           ) : null}
 
@@ -492,6 +521,19 @@ const styles = StyleSheet.create({
   },
   payNowBtnText: {
     color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '800',
+  },
+  linkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 28,
+    paddingHorizontal: 11,
+    borderRadius: 10,
+    borderWidth: 1,
+    gap: 4,
+  },
+  linkBtnText: {
     fontSize: 11.5,
     fontWeight: '800',
   },

@@ -400,3 +400,105 @@ export function getPreferredBillOccurrence(bill, allBills) {
     _noDueDate: true,
   };
 }
+
+function parseCalendarYearMonth(dateStr) {
+  if (!dateStr) return null;
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) {
+    return null;
+  }
+  return { year, month, ymIdx: year * 12 + (month - 1) };
+}
+
+function getCycleSpanMonths(recurrenceType) {
+  const upper = String(recurrenceType || "").trim().toUpperCase();
+  if (upper === "BI_MONTHLY" || upper === "BIMONTHLY") return 2;
+  if (upper === "QUARTERLY" || upper === "QUARTER") return 3;
+  if (
+    upper === "HALF_YEARLY" ||
+    upper === "HALF-YEARLY" ||
+    upper === "HALFYEARLY" ||
+    upper === "SEMI_ANNUAL" ||
+    upper === "SEMI-ANNUAL" ||
+    upper === "SEMIANNUAL"
+  ) {
+    return 6;
+  }
+  if (upper === "YEARLY" || upper === "YEAR" || upper === "ANNUAL") return 12;
+  return 1;
+}
+
+/**
+ * Determines whether a bill can be marked paid / paid now directly,
+ * or should only offer transaction linking.
+ *
+ * Eligible when unpaid & non-skipped AND its due period is:
+ * - Current month, any future month, or future year
+ * - Current-year or prior-year yearly bill
+ * - Immediately previous cycle / last month (e.g. Nov in Dec, or prior cycle for multi-month bills)
+ * - A one-time bill with no due date
+ */
+export function canBillBeMarkedPaid(bill, options = {}) {
+  if (!bill || bill.deleted_at) return false;
+
+  const nowDate = options?.now instanceof Date ? options.now : new Date();
+  const status = computeBillStatus(bill);
+  if (status === BILL_STATUS.PAID || status === BILL_STATUS.SKIPPED) {
+    return false;
+  }
+
+  const dueDateStr = bill.due_date || bill.statement_date || bill.occurrence_date || null;
+  if (!dueDateStr) return true;
+
+  const dueParts = parseCalendarYearMonth(dueDateStr);
+  if (!dueParts) return true;
+
+  const nowY = nowDate.getFullYear();
+  const nowM = nowDate.getMonth() + 1;
+  const nowYmIdx = nowY * 12 + (nowM - 1);
+
+  if (dueParts.ymIdx >= nowYmIdx) {
+    return true;
+  }
+
+  const resolvedType =
+    options?.recurrenceType ||
+    bill._templateRecurrenceType ||
+    bill.recurrence_type ||
+    "";
+
+  if (resolvedType) {
+    const nextDueStr = addRecurrence(String(dueDateStr).slice(0, 10), resolvedType);
+    const nextParts = parseCalendarYearMonth(nextDueStr);
+    if (nextParts && nextParts.ymIdx > nowYmIdx) {
+      return true;
+    }
+  }
+
+  const spanMonths = getCycleSpanMonths(resolvedType);
+
+  if (spanMonths === 12) {
+    return dueParts.year >= nowY - 1;
+  }
+
+  if (spanMonths === 1) {
+    return dueParts.ymIdx >= nowYmIdx - 1;
+  }
+
+  const anchorStr =
+    options?.anchorDate ||
+    bill._templateAnchorDate ||
+    bill.recurrence_effective_date ||
+    dueDateStr;
+  const anchorParts = parseCalendarYearMonth(anchorStr) || dueParts;
+  const offset =
+    (((nowYmIdx - anchorParts.ymIdx) % spanMonths) + spanMonths) % spanMonths;
+  const currentCycleStartYmIdx = nowYmIdx - offset;
+  const previousCycleStartYmIdx = currentCycleStartYmIdx - spanMonths;
+  const minAllowedYmIdx = Math.min(nowYmIdx - 1, previousCycleStartYmIdx);
+
+  return dueParts.ymIdx >= minAllowedYmIdx;
+}

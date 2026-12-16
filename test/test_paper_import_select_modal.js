@@ -4,6 +4,9 @@
  */
 
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const babel = require('@babel/core');
 const {
   selectAllCandidates,
   deselectAllCandidates,
@@ -12,7 +15,7 @@ const {
   filterCandidatesBySearch,
 } = require('../src/utils/smartNotepadUtils');
 
-console.log('Testing Paper Import Selective Checklist Logic...');
+console.log('Testing Paper Import Selective Checklist Logic & Scroll Performance...');
 
 const mockCandidates = [
   { id: '1', title: '14-12-2026: Groceries: Supermarket', amount: 1500, type: 'expense', category: 'Groceries' },
@@ -62,6 +65,61 @@ assert.strictEqual(searchCategory[0].id, '1');
 const searchEmpty = filterCandidatesBySearch(mockCandidates, '');
 assert.strictEqual(searchEmpty.length, 3, 'Empty query returns all candidates');
 console.log('✓ filterCandidatesBySearch works');
+
+// Test 6: SmartNotepadImportSelectModal & MonthPickerModal compile cleanly & eliminate mobile scroll contention
+const importModalPath = path.resolve(__dirname, '../src/components/SmartNotepadImportSelectModal.js');
+const monthModalPath = path.resolve(__dirname, '../src/components/SmartNotepadMonthPickerModal.js');
+
+const importSource = fs.readFileSync(importModalPath, 'utf8');
+const monthSource = fs.readFileSync(monthModalPath, 'utf8');
+
+const importCompiled = babel.transformSync(importSource, {
+  filename: 'SmartNotepadImportSelectModal.js',
+  presets: ['babel-preset-expo'],
+  plugins: ['@babel/plugin-transform-modules-commonjs'],
+});
+assert.ok(importCompiled && importCompiled.code, 'SmartNotepadImportSelectModal must compile cleanly');
+
+const monthCompiled = babel.transformSync(monthSource, {
+  filename: 'SmartNotepadMonthPickerModal.js',
+  presets: ['babel-preset-expo'],
+  plugins: ['@babel/plugin-transform-modules-commonjs'],
+});
+assert.ok(monthCompiled && monthCompiled.code, 'SmartNotepadMonthPickerModal must compile cleanly');
+
+assert.ok(
+  !importSource.includes('<TouchableWithoutFeedback'),
+  'SmartNotepadImportSelectModal must not wrap FlatList inside TouchableWithoutFeedback touch responders'
+);
+assert.ok(
+  !monthSource.includes('<TouchableWithoutFeedback'),
+  'SmartNotepadMonthPickerModal must not wrap ScrollView inside TouchableWithoutFeedback touch responders'
+);
+assert.ok(
+  importSource.includes('<Pressable') && importSource.includes('StyleSheet.absoluteFill'),
+  'Backdrop tap-to-close must use a sibling Pressable overlay behind the modal card'
+);
+assert.ok(
+  importSource.includes('React.memo') || importSource.includes('memo('),
+  'Candidate rows must be memoized so scrolling and toggling do not re-render unaffected rows'
+);
+assert.ok(
+  importSource.includes('keyboardShouldPersistTaps="handled"') &&
+    importSource.includes('nestedScrollEnabled') &&
+    importSource.includes('windowSize={') &&
+    importSource.includes('maxToRenderPerBatch={') &&
+    importSource.includes('initialNumToRender={'),
+  'FlatList must include mobile scroll tuning props (keyboardShouldPersistTaps, nestedScrollEnabled, virtualization batching)'
+);
+assert.ok(
+  importSource.includes('flexShrink: 1'),
+  'FlatList container must allow flexShrink: 1 so it fits cleanly inside maxHeight modal cards on small viewports'
+);
+assert.ok(
+  !/listContent\s*:\s*\{[^}]*\bgap\s*:/.test(importSource),
+  'Avoid flex gap inside virtualized FlatList contentContainerStyle to prevent cell-recycling reflow hitches'
+);
+console.log('✓ Mobile scroll responsiveness & virtualization safeguards verified');
 
 console.log('All Selective Import Tests Passed Successfully!');
 

@@ -27,7 +27,6 @@ import {
   skipBill,
   unskipBill,
   softDeleteBillOccurrence,
-  getTransactionsForBillLink,
   getBillLinkedTransactions,
   linkAdditionalTransaction,
   removeTransactionFromBill,
@@ -39,8 +38,10 @@ import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 import SkipBillModal from '../components/SkipBillModal';
 import UnskipBillModal from '../components/UnskipBillModal';
 import BillForm from '../components/BillForm';
+import LinkTransactionModal from '../components/LinkTransactionModal';
 import CurrencyText from '../components/CurrencyText';
 import {
+  canBillBeMarkedPaid,
   formatCurrency,
   formatDueDate,
   getBillDisplayStatus,
@@ -574,243 +575,6 @@ function YearQuickJumpModal({
         </View>
       </View>
     </Modal>
-  );
-}
-
-function LinkTransactionModal({ visible, bill, onLink, onClose, palette, isDarkMode }) {
-  const [candidates, setCandidates] = useState([]);
-  const [loading, setLoading] = useState(false);
-  const [search, setSearch] = useState('');
-  const [linkingId, setLinkingId] = useState(null);
-
-  useEffect(() => {
-    if (!visible || !bill) return;
-    setSearch('');
-    setLoading(true);
-    Promise.all([getTransactionsForBillLink(bill), getSources(true)])
-      .then(([txs]) => setCandidates(txs || []))
-      .catch(() => setCandidates([]))
-      .finally(() => setLoading(false));
-  }, [visible, bill?.id]);
-
-  const filteredCandidates = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    if (!query) return candidates;
-    return candidates.filter((tx) => {
-      const notes = String(tx.notes || '').toLowerCase();
-      const source = String(tx.source_name || '').toLowerCase();
-      const category = String(tx.category_name || '').toLowerCase();
-      const amount = String(tx.amount || '').toLowerCase();
-      const date = tx.date
-        ? new Date(tx.date)
-            .toLocaleDateString('en-IN', {
-              day: 'numeric',
-              month: 'short',
-              year: 'numeric',
-            })
-            .toLowerCase()
-        : '';
-      return (
-        notes.includes(query) ||
-        source.includes(query) ||
-        category.includes(query) ||
-        amount.includes(query) ||
-        date.includes(query)
-      );
-    });
-  }, [candidates, search]);
-
-  return (
-    <ResponsiveBottomSheet
-      visible={visible}
-      animationType="slide"
-      maxHeightRatio={0.82}
-      backdropColor={isDarkMode ? 'rgba(0, 0, 0, 0.72)' : 'rgba(15, 23, 42, 0.55)'}
-      onRequestClose={onClose}
-      sheetStyle={[
-        styles.pickerSheetContainer,
-        {
-          backgroundColor: palette.cardBg,
-          borderColor: palette.cardBorder,
-        },
-      ]}
-    >
-      {({ maxHeight }) => (
-        <View style={{ maxHeight }}>
-          <View
-            style={[
-              styles.sheetHandle,
-              { backgroundColor: isDarkMode ? '#475569' : '#CBD5E1' },
-            ]}
-          />
-
-          <View style={styles.sheetHeaderRow}>
-            <View style={styles.sheetHeaderTextWrap}>
-              <Text style={[styles.sheetTitle, { color: palette.textPrimary }]}>
-                Link Transaction
-              </Text>
-              <Text style={[styles.sheetSubtitle, { color: palette.textSecondary }]}>
-                For "{bill?.name}" · {filteredCandidates.length} available
-              </Text>
-            </View>
-            <TouchableOpacity
-              onPress={onClose}
-              activeOpacity={0.75}
-              style={[styles.sheetCloseBtn, { backgroundColor: palette.surfaceSubtle }]}
-            >
-              <MaterialCommunityIcons name="close" size={18} color={palette.textSecondary} />
-            </TouchableOpacity>
-          </View>
-
-          <View
-            style={[
-              styles.sheetSearchBox,
-              {
-                backgroundColor: palette.inputBg,
-                borderColor: palette.cardBorder,
-              },
-            ]}
-          >
-            <MaterialCommunityIcons name="magnify" size={20} color={palette.textSecondary} />
-            <TextInput
-              placeholder="Search by note, amount, account..."
-              placeholderTextColor={palette.textMuted}
-              value={search}
-              onChangeText={setSearch}
-              style={[styles.sheetSearchInput, { color: palette.textPrimary }]}
-              autoCorrect={false}
-            />
-            {!!search && (
-              <TouchableOpacity onPress={() => setSearch('')}>
-                <MaterialCommunityIcons name="close-circle" size={18} color={palette.textMuted} />
-              </TouchableOpacity>
-            )}
-          </View>
-
-          {loading ? (
-            <View style={styles.modalLoadingWrap}>
-              <ActivityIndicator size="small" color={palette.positive} />
-              <Text style={[styles.modalLoadingText, { color: palette.textSecondary }]}>
-                Finding unlinked transactions...
-              </Text>
-            </View>
-          ) : filteredCandidates.length === 0 ? (
-            <View style={styles.emptyCandidatesBox}>
-              <MaterialCommunityIcons
-                name="text-box-search-outline"
-                size={36}
-                color={palette.textMuted}
-              />
-              <Text style={[styles.emptyCandidatesTitle, { color: palette.textPrimary }]}>
-                No matching transactions
-              </Text>
-              <Text style={[styles.emptyCandidatesSub, { color: palette.textSecondary }]}>
-                {search
-                  ? 'Try a different search term'
-                  : 'Only expense transactions within 45 days can be linked.'}
-              </Text>
-              {search ? (
-                <TouchableOpacity onPress={() => setSearch('')} style={{ marginTop: 10 }}>
-                  <Text style={{ color: palette.positive, fontWeight: '800', fontSize: 12.5 }}>
-                    Clear Search
-                  </Text>
-                </TouchableOpacity>
-              ) : null}
-            </View>
-          ) : (
-            <FlatList
-              data={filteredCandidates}
-              keyExtractor={(t) => String(t.id)}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-              style={{ maxHeight: Math.max(200, maxHeight - 165) }}
-              renderItem={({ item: tx }) => {
-                const iconColor = tx.category_color || palette.positive;
-                const iconBg = isDarkMode ? `${iconColor}2E` : `${iconColor}18`;
-                return (
-                  <TouchableOpacity
-                    onPress={() => {
-                      setLinkingId(tx.id);
-                      setTimeout(async () => {
-                        try {
-                          await onLink(tx);
-                        } finally {
-                          setLinkingId(null);
-                        }
-                      }, 0);
-                    }}
-                    disabled={linkingId !== null}
-                    activeOpacity={0.75}
-                    style={[
-                      styles.candidateRow,
-                      { borderBottomColor: palette.divider },
-                      linkingId !== null && linkingId !== tx.id && { opacity: 0.5 },
-                    ]}
-                  >
-                    <View style={[styles.candidateIconWrap, { backgroundColor: iconBg }]}>
-                      <MaterialCommunityIcons
-                        name={tx.category_icon || 'cash'}
-                        size={20}
-                        color={iconColor}
-                      />
-                    </View>
-
-                    <View style={styles.candidateBody}>
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.candidateNotes, { color: palette.textPrimary }]}
-                      >
-                        {tx.notes || 'Payment Transaction'}
-                      </Text>
-                      <View style={styles.candidateMetaRow}>
-                        <Text style={[styles.candidateDate, { color: palette.textSecondary }]}>
-                          {tx.date
-                            ? new Date(tx.date).toLocaleDateString('en-IN', {
-                                day: 'numeric',
-                                month: 'short',
-                                year: 'numeric',
-                              })
-                            : '—'}
-                        </Text>
-                        {tx.source_name ? (
-                          <View
-                            style={[
-                              styles.candidateSourceTag,
-                              { backgroundColor: palette.surfaceSubtle },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                styles.candidateSourceText,
-                                { color: palette.textSecondary },
-                              ]}
-                            >
-                              {tx.source_name}
-                            </Text>
-                          </View>
-                        ) : null}
-                      </View>
-                    </View>
-
-                    <View style={styles.candidateRight}>
-                      <CurrencyText
-                        amount={tx.amount}
-                        style={[styles.candidateAmount, { color: palette.textPrimary }]}
-                      />
-                      {linkingId === tx.id ? (
-                        <ActivityIndicator size="small" color={palette.positive} />
-                      ) : (
-                        <Feather name="chevron-right" size={17} color={palette.textMuted} />
-                      )}
-                    </View>
-                  </TouchableOpacity>
-                );
-              }}
-            />
-          )}
-        </View>
-      )}
-    </ResponsiveBottomSheet>
   );
 }
 
@@ -1398,18 +1162,15 @@ export default function BillDetailScreen({ route, navigation }) {
   const isPaidOrSkipped = isFullyPaid || isSkipped;
   const isAnyLoading = isMarkingPaid || isSkipping || isUnskipping;
 
-  const isPayable = (() => {
-    if (isPaidOrSkipped) return false;
-    if (!activeBill?.due_date) return true;
-    const dueDate = new Date(activeBill.due_date);
-    const now = new Date();
-    if (bill?.recurrence_type === 'YEARLY') {
-      return dueDate.getFullYear() <= now.getFullYear();
-    }
-    if (dueDate.getFullYear() < now.getFullYear()) return true;
-    if (dueDate.getFullYear() > now.getFullYear()) return false;
-    return dueDate.getMonth() <= now.getMonth();
-  })();
+  const isPayable =
+    !isPaidOrSkipped &&
+    canBillBeMarkedPaid(activeBill, {
+      recurrenceType: bill?.recurrence_type || activeBill?.recurrence_type,
+      anchorDate:
+        bill?.recurrence_effective_date ||
+        bill?.due_date ||
+        activeBill?.due_date,
+    });
 
   const statusTone = isFullyPaid
     ? {

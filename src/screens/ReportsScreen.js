@@ -30,14 +30,26 @@ const REPORT_MODES = [
 
 const FLOW_FILTERS = [
   { key: 'all', label: 'All' },
-  { key: 'expense', label: 'Expenses' },
-  { key: 'income', label: 'Income' },
+  { key: 'expense', label: 'Spent' },
+  { key: 'income', label: 'Money In' },
 ];
 
 const SORT_MODES = [
-  { key: 'amount_desc', label: 'Top Spend', icon: 'sort-descending' },
-  { key: 'name_asc', label: 'Name A–Z', icon: 'sort-alphabetical-ascending' },
+  { key: 'amount_desc', label: 'Highest', icon: 'sort-descending' },
+  { key: 'name_asc', label: 'A to Z', icon: 'sort-alphabetical-ascending' },
 ];
+
+const MODE_PLURAL_UNITS = {
+  daily: ['day', 'days'],
+  weekly: ['week', 'weeks'],
+  monthly: ['month', 'months'],
+  yearly: ['year', 'years'],
+};
+
+const formatPeriodCountLabel = (count, reportMode) => {
+  const [singular, plural] = MODE_PLURAL_UNITS[reportMode] || ['date', 'dates'];
+  return `${count} ${count === 1 ? singular : plural}`;
+};
 
 const pad2 = (n) => String(n).padStart(2, '0');
 
@@ -91,7 +103,7 @@ const getReadablePeriodLabel = (label, mode) => {
     return `${startOfWeek.getDate()} ${startMonth}–${endOfWeek.getDate()} ${endMonth}`;
   }
   if (mode === 'monthly') {
-    return `${MONTH_NAMES[d.getMonth()]} '${String(d.getFullYear()).slice(2)}`;
+    return `${MONTH_NAMES[d.getMonth()]} ${d.getFullYear()}`;
   }
   if (mode === 'yearly') {
     return String(d.getFullYear());
@@ -189,8 +201,8 @@ const ReportItemCard = React.memo(
 
       if (sortMode === 'name_asc') {
         rows.sort((a, b) => {
-          const nameA = String(categoriesMap[a.cid]?.name || 'Uncategorized');
-          const nameB = String(categoriesMap[b.cid]?.name || 'Uncategorized');
+          const nameA = String(categoriesMap[a.cid]?.name || 'No Category');
+          const nameB = String(categoriesMap[b.cid]?.name || 'No Category');
           return nameA.localeCompare(nameB);
         });
       } else {
@@ -218,10 +230,9 @@ const ReportItemCard = React.memo(
               {displayLabel || data.label}
             </Text>
             <Text style={[styles.periodCardMeta, { color: palette.textMuted }]}>
-              {data.label}
               {Number(data.txCount || 0) > 0
-                ? ` · ${data.txCount} ${data.txCount === 1 ? 'entry' : 'entries'}`
-                : ''}
+                ? `${data.txCount} ${data.txCount === 1 ? 'item' : 'items'}`
+                : 'No items'}
             </Text>
           </View>
 
@@ -275,7 +286,7 @@ const ReportItemCard = React.memo(
           <View style={styles.categoryBreakdown}>
             {categoryRows.map((entry) => {
               const cat = categoriesMap[entry.cid] || {
-                name: 'Uncategorized',
+                name: 'No Category',
                 icon: 'tag',
                 color: palette.primary,
               };
@@ -360,7 +371,7 @@ const ReportItemCard = React.memo(
 
                     {entry.count > 0 && (
                       <Text style={[styles.catEntryMeta, { color: palette.textMuted }]}>
-                        {entry.count} {entry.count === 1 ? 'transaction' : 'transactions'}
+                        {entry.count} {entry.count === 1 ? 'item' : 'items'}
                         {balanceVisible ? '' : ' · hidden'}
                       </Text>
                     )}
@@ -371,7 +382,11 @@ const ReportItemCard = React.memo(
           </View>
         ) : (
           <Text style={[styles.emptyCatFilterText, { color: palette.textMuted }]}>
-            No {flowFilter} entries for this period.
+            {flowFilter === 'expense'
+              ? 'No money spent in this time.'
+              : flowFilter === 'income'
+                ? 'No money received in this time.'
+                : 'No items in this time.'}
           </Text>
         )}
       </View>
@@ -612,13 +627,13 @@ export default function ReportsScreen() {
               </View>
               <View style={styles.heroTitleTextCol}>
                 <Text style={[styles.heroEyebrow, { color: palette.textSecondary }]}>
-                  {effectiveSelectedPeriod ? 'SELECTED PERIOD CASHFLOW' : 'ALL PERIODS CASHFLOW'}
+                  {effectiveSelectedPeriod ? 'MONEY BALANCE' : 'TOTAL BALANCE'}
                 </Text>
                 <Text style={[styles.heroSubMeta, { color: palette.textMuted }]}>
                   {effectiveSelectedPeriod
                     ? formatLabel(effectiveSelectedPeriod)
-                    : `${reportData.length} periods`}{' '}
-                  · {scopeTotals.txCount} {scopeTotals.txCount === 1 ? 'entry' : 'entries'}
+                    : formatPeriodCountLabel(reportData.length, mode)}{' '}
+                  · {scopeTotals.txCount} {scopeTotals.txCount === 1 ? 'item' : 'items'}
                 </Text>
               </View>
             </View>
@@ -636,14 +651,14 @@ export default function ReportsScreen() {
                     { color: isSurplus ? palette.positive : palette.negative },
                   ]}
                 >
-                  {isSurplus ? 'Surplus' : 'Deficit'}
+                  {scopeTotals.balance === 0 ? 'Even' : isSurplus ? 'Saved' : 'Spent More'}
                 </Text>
               </View>
 
               <TouchableOpacity
                 onPress={toggleBalance}
                 activeOpacity={0.75}
-                accessibilityLabel={balanceVisible ? 'Hide report amounts' : 'Show report amounts'}
+                accessibilityLabel={balanceVisible ? 'Hide amounts' : 'Show amounts'}
                 style={[
                   styles.eyeToggleBtn,
                   {
@@ -676,15 +691,17 @@ export default function ReportsScreen() {
             />
           </Text>
 
-          {/* Dual Income vs Expense Ratio Track */}
+          {/* Dual Money In vs Out Ratio Track */}
           <View style={styles.heroRatioBlock}>
             <View style={styles.heroRatioLabels}>
               <Text style={[styles.heroRatioText, { color: palette.textSecondary }]}>
-                Cashflow Split
+                Money In vs Out
               </Text>
               <Text style={[styles.heroRatioText, { color: palette.textSecondary }]}>
                 {scopeTotals.savingsRate !== null
-                  ? `Savings Rate: ${scopeTotals.savingsRate}%`
+                  ? scopeTotals.savingsRate >= 0
+                    ? `Saved ${scopeTotals.savingsRate}%`
+                    : `Spent ${Math.abs(scopeTotals.savingsRate)}% extra`
                   : `${scopeTotals.incomeShare}% In · ${100 - scopeTotals.incomeShare}% Out`}
               </Text>
             </View>
@@ -740,7 +757,7 @@ export default function ReportsScreen() {
                   </Text>
                 </View>
               </View>
-              <Text style={[styles.heroStatLabel, { color: palette.textSecondary }]}>Income</Text>
+              <Text style={[styles.heroStatLabel, { color: palette.textSecondary }]}>Money In</Text>
               <CurrencyText
                 amount={scopeTotals.income}
                 minimumFractionDigits={0}
@@ -787,7 +804,7 @@ export default function ReportsScreen() {
                   </Text>
                 </View>
               </View>
-              <Text style={[styles.heroStatLabel, { color: palette.textSecondary }]}>Expense</Text>
+              <Text style={[styles.heroStatLabel, { color: palette.textSecondary }]}>Money Spent</Text>
               <CurrencyText
                 amount={scopeTotals.expense}
                 minimumFractionDigits={0}
@@ -814,10 +831,10 @@ export default function ReportsScreen() {
         <View style={styles.chartCardHeader}>
           <View style={styles.chartHeaderTextCol}>
             <Text style={[styles.chartTitle, { color: palette.textPrimary }]}>
-              Income vs Expense Trend
+              Money In vs Spent
             </Text>
             <Text style={[styles.chartSubtitle, { color: palette.textMuted }]}>
-              Tap any period column to filter breakdown
+              Tap any bar to see its details
             </Text>
           </View>
 
@@ -827,7 +844,7 @@ export default function ReportsScreen() {
                 activeOpacity={0.75}
                 onPress={() => setChartOffset((prev) => Math.max(0, prev - 1))}
                 disabled={chartOffset === 0}
-                accessibilityLabel="Newer periods"
+                accessibilityLabel="Show newer dates"
                 style={[
                   styles.chartNavBtn,
                   {
@@ -844,7 +861,7 @@ export default function ReportsScreen() {
                 activeOpacity={0.75}
                 onPress={() => setChartOffset((prev) => prev + 1)}
                 disabled={chartOffset >= reportData.length - 5}
-                accessibilityLabel="Older periods"
+                accessibilityLabel="Show older dates"
                 style={[
                   styles.chartNavBtn,
                   {
@@ -875,7 +892,7 @@ export default function ReportsScreen() {
               color={palette.textMuted}
             />
             <Text style={[styles.emptyText, { color: palette.textSecondary }]}>
-              No data available for this period
+              No records for this time yet
             </Text>
           </View>
         ) : (
@@ -1014,7 +1031,7 @@ export default function ReportsScreen() {
                   style={[styles.clearFilterPill, { backgroundColor: palette.cardBg }]}
                 >
                   <Text style={[styles.clearFilterText, { color: palette.primaryText }]}>
-                    All Periods
+                    Show All
                   </Text>
                   <MaterialCommunityIcons
                     name="close"
@@ -1029,11 +1046,11 @@ export default function ReportsScreen() {
             <View style={styles.legendRow}>
               <View style={styles.legendItem}>
                 <View style={[styles.dot, { backgroundColor: palette.positive }]} />
-                <Text style={[styles.legendText, { color: palette.textSecondary }]}>Income</Text>
+                <Text style={[styles.legendText, { color: palette.textSecondary }]}>Money In</Text>
               </View>
               <View style={styles.legendItem}>
                 <View style={[styles.dot, { backgroundColor: palette.negative }]} />
-                <Text style={[styles.legendText, { color: palette.textSecondary }]}>Expense</Text>
+                <Text style={[styles.legendText, { color: palette.textSecondary }]}>Money Spent</Text>
               </View>
             </View>
           </View>
@@ -1193,7 +1210,7 @@ export default function ReportsScreen() {
         <View style={styles.fullLoader}>
           <ActivityIndicator size="large" color={palette.primary} />
           <Text style={[styles.loadingText, { color: palette.textSecondary }]}>
-            Loading financial reports...
+            Loading your report...
           </Text>
         </View>
       ) : (

@@ -364,7 +364,8 @@ export async function syncRecurringCycleDuplicatesOnPayment(bill, { paidAt, txId
     template.due_date,
     template.recurrence_interval,
   );
-  const billKey = bill.recurrence_occurrence_key ||
+  const billKey =
+    normalizeOccurrenceKey(bill.recurrence_occurrence_key, template.recurrence_type) ||
     getRecurrenceOccurrenceKey(
       template.recurrence_type,
       bill.due_date,
@@ -393,13 +394,16 @@ export async function syncRecurringCycleDuplicatesOnPayment(bill, { paidAt, txId
 
   // 2. Query any other child bills for this template with the same cycle:
   const siblingRes = await executeSql(
-    `SELECT * FROM bills WHERE parent_bill_id = ? AND id != ? AND deleted_at IS NULL`,
-    [templateId, bill.id],
+    `SELECT * FROM bills WHERE parent_bill_id = ?`,
+    [templateId],
   );
-  const siblings = rowsToArray(siblingRes);
+  const siblings = rowsToArray(siblingRes).filter(
+    (s) => !s.deleted_at && Number(s.id) !== Number(bill.id),
+  );
 
   for (const sibling of siblings) {
-    const sKey = sibling.recurrence_occurrence_key ||
+    const sKey =
+      normalizeOccurrenceKey(sibling.recurrence_occurrence_key, template.recurrence_type) ||
       getRecurrenceOccurrenceKey(
         template.recurrence_type,
         sibling.due_date,
@@ -1001,7 +1005,8 @@ export async function getAvailableBillsForTransactionLink(transactionId, preload
         const hasChildOverride = allBills.some((child) => {
           if (Number(child.parent_bill_id) !== Number(b.id)) return false;
           const cMonth = child.due_date ? String(child.due_date).slice(0, 7) : "";
-          const cKey = child.recurrence_occurrence_key ||
+          const cKey =
+            normalizeOccurrenceKey(child.recurrence_occurrence_key, b.recurrence_type) ||
             getRecurrenceOccurrenceKey(b.recurrence_type, child.due_date, b.recurrence_interval);
           return (tKey && cKey && String(tKey) === String(cKey)) || (tMonth && cMonth === tMonth);
         });
@@ -1050,7 +1055,8 @@ export async function getAvailableBillsForTransactionLink(transactionId, preload
       if (b.is_recurring || b.parent_bill_id) {
         const templateId = Number(b.parent_bill_id || b.id);
         const dateStr = b.due_date ? String(b.due_date).slice(0, 10) : "";
-        const cycleKey = b.recurrence_occurrence_key ||
+        const cycleKey =
+          normalizeOccurrenceKey(b.recurrence_occurrence_key, b.recurrence_type) ||
           (b.recurrence_type && dateStr ? getRecurrenceOccurrenceKey(b.recurrence_type, dateStr, b.recurrence_interval) : null) ||
           dateStr.slice(0, 7) ||
           String(b.id);
@@ -1307,11 +1313,93 @@ async function getDeletedOccurrenceKeys(parentBillId) {
     const row = result.rows.item(i);
 
     if (row?.recurrence_occurrence_key) {
-      keys.add(String(row.recurrence_occurrence_key));
+      const rawKey = String(row.recurrence_occurrence_key);
+      keys.add(rawKey);
+      const normKey = normalizeOccurrenceKey(rawKey);
+      if (normKey) {
+        keys.add(normKey);
+      }
     }
   }
 
   return keys;
+}
+
+const MONTH_CYCLE_RECURRENCE_TYPES = new Set([
+  "monthly",
+  "month",
+  "bi_monthly",
+  "bimonthly",
+  "quarterly",
+  "quarter",
+  "half_yearly",
+  "half-yearly",
+  "halfyearly",
+  "semi_annual",
+  "semi-annual",
+  "semiannual",
+]);
+
+const YEAR_CYCLE_RECURRENCE_TYPES = new Set(["yearly", "year", "annual"]);
+
+/**
+ * Returns true when a recurring template row acts purely as a future rule anchor
+ * (its own due_date is earlier than recurrence_effective_date, it has children,
+ * and it carries no payment/skip state for its anchor date).
+ */
+function isAnchorOnlyTemplate(template, hasChildren) {
+  return Boolean(
+    hasChildren &&
+    template &&
+    template.recurrence_effective_date &&
+    template.due_date &&
+    String(template.due_date).slice(0, 10) < String(template.recurrence_effective_date).slice(0, 10) &&
+    Number(template.is_paid) !== 1 &&
+    template.status !== BILL_STATUS.PAID &&
+    template.status !== BILL_STATUS.SKIPPED &&
+    !template.linked_transaction_id,
+  );
+}
+
+/**
+ * Normalizes legacy occurrence keys (e.g. "bi_monthly:2026-04-01:1") to stable
+ * cycle keys ("2026-04") without collapsing existing "YYYY-MM" keys into "YYYY"
+ * when a series changes from monthly to yearly.
+ */
+export function normalizeOccurrenceKey(key, recurrenceType = null) {
+  if (!key) return null;
+  const raw = String(key).trim();
+  if (!raw) return null;
+
+  const monthIntervalMatch = raw.match(
+    /^(?:bi_monthly|bimonthly|quarterly|quarter|half_yearly|half-yearly|halfyearly|semi_annual|semi-annual|semiannual|monthly|month):(\d{4}-\d{2})(?:-\d{2})?(?::\d+)?$/i,
+  );
+  if (monthIntervalMatch) {
+    return monthIntervalMatch[1];
+  }
+
+  const yearIntervalMatch = raw.match(
+    /^(?:yearly|year|annual):(\d{4})(?:-\d{2}-\d{2})?(?::\d+)?$/i,
+  );
+  if (yearIntervalMatch) {
+    return yearIntervalMatch[1];
+  }
+
+  if (/^\d{4}-\d{2}$/.test(raw) || /^\d{4}$/.test(raw)) {
+    return raw;
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw) && recurrenceType) {
+    const type = String(recurrenceType).trim().toLowerCase();
+    if (MONTH_CYCLE_RECURRENCE_TYPES.has(type)) {
+      return raw.slice(0, 7);
+    }
+    if (YEAR_CYCLE_RECURRENCE_TYPES.has(type)) {
+      return raw.slice(0, 4);
+    }
+  }
+
+  return raw;
 }
 
 /**
@@ -1320,7 +1408,7 @@ async function getDeletedOccurrenceKeys(parentBillId) {
  * YEARLY:
  *   2026
  *
- * MONTHLY:
+ * MONTHLY / BI_MONTHLY / QUARTERLY / HALF_YEARLY:
  *   2026-09
  *
  * WEEKLY:
@@ -1329,8 +1417,8 @@ async function getDeletedOccurrenceKeys(parentBillId) {
  * DAILY:
  *   2026-09-20
  *
- * The key represents the recurrence occurrence,
- * NOT the editable bill due date.
+ * The key represents the recurrence cycle,
+ * NOT the editable bill due date day.
  */
 function getRecurrenceOccurrenceKey(
   recurrenceType,
@@ -1343,16 +1431,16 @@ function getRecurrenceOccurrenceKey(
 
   if (!date || date.length < 10) return null;
 
-  const type = String(recurrenceType || "").toLowerCase();
+  const type = String(recurrenceType || "").trim().toLowerCase();
 
   const year = date.slice(0, 4);
   const month = date.slice(0, 7);
 
-  if (type === "yearly" || type === "year" || type === "annual") {
+  if (YEAR_CYCLE_RECURRENCE_TYPES.has(type)) {
     return year;
   }
 
-  if (type === "monthly" || type === "month") {
+  if (MONTH_CYCLE_RECURRENCE_TYPES.has(type)) {
     return month;
   }
 
@@ -1367,6 +1455,338 @@ function getRecurrenceOccurrenceKey(
 
   // Fallback for custom recurrence types.
   return `${type || "custom"}:${date}:${recurrenceInterval || 1}`;
+}
+
+function parseYmdParts(dateStr) {
+  if (!dateStr) return null;
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  if (
+    !Number.isFinite(y) ||
+    !Number.isFinite(m) ||
+    !Number.isFinite(d) ||
+    m < 1 ||
+    m > 12 ||
+    d < 1 ||
+    d > 31
+  ) {
+    return null;
+  }
+  return { y, m, d, ymd: `${match[1]}-${match[2]}-${match[3]}` };
+}
+
+function daysInCalendarMonth(year, month) {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function formatYmdParts(year, month, day) {
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function shiftCalendarMonth(year, month, deltaMonths) {
+  const total = year * 12 + (month - 1) + deltaMonths;
+  return {
+    y: Math.floor(total / 12),
+    m: (((total % 12) + 12) % 12) + 1,
+  };
+}
+
+function isBillSettledOrSkipped(bill, linksCount = 0) {
+  if (!bill || bill.deleted_at) return false;
+  const status = computeBillStatus(bill);
+  return Boolean(
+    Number(bill.is_paid) === 1 ||
+      status === BILL_STATUS.PAID ||
+      status === BILL_STATUS.PARTIALLY_PAID ||
+      status === BILL_STATUS.SKIPPED ||
+      bill.status === BILL_STATUS.SKIPPED ||
+      bill.status === BILL_STATUS.PAID ||
+      bill.linked_transaction_id ||
+      Number(bill.is_completely_paid) === 1 ||
+      Number(bill.is_partially_paid) === 1 ||
+      Number(bill.paid_amount || 0) > 0 ||
+      Number(linksCount || 0) > 0,
+  );
+}
+
+/**
+ * Pure calendar-integer recurrence duration bounds for a given occurrence date.
+ * Avoids JS Date local/UTC timezone drift and startDate clamping so shifted
+ * occurrences anywhere inside the recurrence window (e.g. a Dec–Jan BI_MONTHLY
+ * bill moved to Jan 5) resolve to the same duration window & periodKey.
+ */
+function getRecurrenceDurationBounds(
+  recurrenceType,
+  targetDateStr,
+  anchorDateStr = null,
+  recurrenceInterval = 1,
+) {
+  const target = parseYmdParts(targetDateStr);
+  if (!target) return null;
+
+  const type = String(recurrenceType || "").trim().toLowerCase();
+  if (!type) return null;
+
+  if (YEAR_CYCLE_RECURRENCE_TYPES.has(type)) {
+    const startY = target.y;
+    return {
+      minYmd: formatYmdParts(startY, 1, 1),
+      maxYmd: formatYmdParts(startY, 12, 31),
+      periodKey: `yearly:${startY}`,
+    };
+  }
+
+  if (MONTH_CYCLE_RECURRENCE_TYPES.has(type)) {
+    let spanMonths = 1;
+    if (type === "bi_monthly" || type === "bimonthly") {
+      spanMonths = 2;
+    } else if (type === "quarterly" || type === "quarter") {
+      spanMonths = 3;
+    } else if (
+      type === "half_yearly" ||
+      type === "half-yearly" ||
+      type === "halfyearly" ||
+      type === "semi_annual" ||
+      type === "semi-annual" ||
+      type === "semiannual"
+    ) {
+      spanMonths = 6;
+    } else if (Number(recurrenceInterval) > 1) {
+      spanMonths = Number(recurrenceInterval);
+    }
+
+    const anchor = parseYmdParts(anchorDateStr) || target;
+    const anchorIdx = anchor.y * 12 + (anchor.m - 1);
+    const targetIdx = target.y * 12 + (target.m - 1);
+    const offset =
+      spanMonths > 1
+        ? (((targetIdx - anchorIdx) % spanMonths) + spanMonths) % spanMonths
+        : 0;
+    const start = shiftCalendarMonth(target.y, target.m, -offset);
+    const end = shiftCalendarMonth(start.y, start.m, spanMonths - 1);
+    const startYm = `${String(start.y).padStart(4, "0")}-${String(start.m).padStart(2, "0")}`;
+    return {
+      minYmd: formatYmdParts(start.y, start.m, 1),
+      maxYmd: formatYmdParts(
+        end.y,
+        end.m,
+        daysInCalendarMonth(end.y, end.m),
+      ),
+      periodKey: `${spanMonths}m:${startYm}`,
+    };
+  }
+
+  if (type === "weekly" || type === "week") {
+    const targetMs = Date.UTC(target.y, target.m - 1, target.d);
+    const utcDay = new Date(targetMs).getUTCDay();
+    const mondayOffset = (utcDay + 6) % 7;
+    const minDate = new Date(targetMs - mondayOffset * 86400000);
+    const maxDate = new Date(minDate.getTime() + 6 * 86400000);
+    const minYmd = formatYmdParts(
+      minDate.getUTCFullYear(),
+      minDate.getUTCMonth() + 1,
+      minDate.getUTCDate(),
+    );
+    const maxYmd = formatYmdParts(
+      maxDate.getUTCFullYear(),
+      maxDate.getUTCMonth() + 1,
+      maxDate.getUTCDate(),
+    );
+    return {
+      minYmd,
+      maxYmd,
+      periodKey: `weekly:${minYmd}`,
+    };
+  }
+
+  if (type === "daily" || type === "day") {
+    return {
+      minYmd: target.ymd,
+      maxYmd: target.ymd,
+      periodKey: `daily:${target.ymd}`,
+    };
+  }
+
+  return {
+    minYmd: target.ymd,
+    maxYmd: target.ymd,
+    periodKey: `${type}:${target.ymd}`,
+  };
+}
+
+function findExistingOccurrenceInDuration({
+  template,
+  targetDateOnly,
+  candidateRows = [],
+  linksByBill = null,
+  effectiveDateOnly = null,
+  anchorDateStr = null,
+  includeTemplate = true,
+}) {
+  if (!template || !targetDateOnly) return null;
+
+  const recurrenceType = template.recurrence_type;
+  const recurrenceInterval = template.recurrence_interval || 1;
+  const resolvedAnchorStr = anchorDateStr || targetDateOnly;
+  const bounds = getRecurrenceDurationBounds(
+    recurrenceType,
+    targetDateOnly,
+    resolvedAnchorStr,
+    recurrenceInterval,
+  );
+  const targetNormKey = normalizeOccurrenceKey(
+    getRecurrenceOccurrenceKey(recurrenceType, targetDateOnly, recurrenceInterval),
+    recurrenceType,
+  );
+  const targetYm = String(targetDateOnly).slice(0, 7);
+  const effectiveStr = effectiveDateOnly
+    ? String(effectiveDateOnly).slice(0, 10)
+    : null;
+
+  const candidates = [];
+  for (const row of candidateRows) {
+    if (!row || row.deleted_at) continue;
+    const rowDate = row.due_date ? String(row.due_date).slice(0, 10) : "";
+    const rowKey = normalizeOccurrenceKey(
+      row.recurrence_occurrence_key,
+      recurrenceType,
+    );
+
+    if (targetNormKey && rowKey && rowKey === targetNormKey) {
+      candidates.push(row);
+      continue;
+    }
+
+    if (!rowDate || !bounds) continue;
+    if (rowDate < bounds.minYmd || rowDate > bounds.maxYmd) continue;
+
+    // Pre-effective rows from an earlier rule don't block the new rule unless
+    // they fall in the same calendar month as targetDateOnly.
+    if (
+      effectiveStr &&
+      rowDate < effectiveStr &&
+      rowDate.slice(0, 7) !== targetYm
+    ) {
+      continue;
+    }
+
+    candidates.push(row);
+  }
+
+  if (includeTemplate && template && !template.deleted_at) {
+    const templateDate = template.due_date
+      ? String(template.due_date).slice(0, 10)
+      : "";
+    const templateLinks = linksByBill
+      ? linksByBill.get(Number(template.id)) || 0
+      : 0;
+    const hasChildren = candidateRows.some((r) => r && !r.deleted_at);
+    const anchorOnly = isAnchorOnlyTemplate(template, hasChildren);
+
+    if (
+      !anchorOnly &&
+      templateDate &&
+      bounds &&
+      templateDate >= bounds.minYmd &&
+      templateDate <= bounds.maxYmd
+    ) {
+      const respectsEffective =
+        !effectiveStr ||
+        templateDate >= effectiveStr ||
+        templateDate.slice(0, 7) === targetYm ||
+        isBillSettledOrSkipped(template, templateLinks);
+      if (respectsEffective) {
+        candidates.push(template);
+      }
+    }
+  }
+
+  if (!candidates.length) return null;
+
+  candidates.sort((a, b) => {
+    const aLinks = linksByBill ? linksByBill.get(Number(a.id)) || 0 : 0;
+    const bLinks = linksByBill ? linksByBill.get(Number(b.id)) || 0 : 0;
+    const aSettled = isBillSettledOrSkipped(a, aLinks) ? 1 : 0;
+    const bSettled = isBillSettledOrSkipped(b, bLinks) ? 1 : 0;
+    if (aSettled !== bSettled) return bSettled - aSettled;
+
+    const aIsChild = a.parent_bill_id ? 1 : 0;
+    const bIsChild = b.parent_bill_id ? 1 : 0;
+    if (aIsChild !== bIsChild) return bIsChild - aIsChild;
+
+    const aExact =
+      String(a.due_date || "").slice(0, 10) === targetDateOnly ? 1 : 0;
+    const bExact =
+      String(b.due_date || "").slice(0, 10) === targetDateOnly ? 1 : 0;
+    if (aExact !== bExact) return bExact - aExact;
+
+    return Number(b.id || 0) - Number(a.id || 0);
+  });
+
+  return candidates[0];
+}
+
+function isOccurrenceDeletedInDuration({
+  template,
+  occurrenceKey,
+  targetDateOnly,
+  deletedKeys,
+  effectiveDateOnly = null,
+  anchorDateStr = null,
+}) {
+  if (!deletedKeys || deletedKeys.size === 0) return false;
+  const recurrenceType = template?.recurrence_type;
+  const recurrenceInterval = template?.recurrence_interval || 1;
+  const normTargetKey = normalizeOccurrenceKey(occurrenceKey, recurrenceType);
+
+  if (occurrenceKey && deletedKeys.has(String(occurrenceKey))) return true;
+  if (normTargetKey && deletedKeys.has(String(normTargetKey))) return true;
+  if (targetDateOnly && deletedKeys.has(String(targetDateOnly))) return true;
+
+  const resolvedAnchorStr = anchorDateStr || targetDateOnly;
+  const bounds = targetDateOnly
+    ? getRecurrenceDurationBounds(
+        recurrenceType,
+        targetDateOnly,
+        resolvedAnchorStr,
+        recurrenceInterval,
+      )
+    : null;
+  const targetYm = targetDateOnly ? String(targetDateOnly).slice(0, 7) : null;
+  const effectiveStr = effectiveDateOnly
+    ? String(effectiveDateOnly).slice(0, 10)
+    : null;
+
+  for (const rawKey of deletedKeys) {
+    const dk = String(rawKey || "").trim();
+    if (!dk) continue;
+    const normDk = normalizeOccurrenceKey(dk, recurrenceType);
+    if (normTargetKey && normDk && normDk === normTargetKey) {
+      return true;
+    }
+    if (bounds && /^\d{4}-\d{2}-\d{2}$/.test(dk)) {
+      if (dk >= bounds.minYmd && dk <= bounds.maxYmd) {
+        if (!effectiveStr || dk >= effectiveStr || dk.slice(0, 7) === targetYm) {
+          return true;
+        }
+      }
+    } else if (bounds && /^\d{4}-\d{2}$/.test(dk)) {
+      if (dk >= bounds.minYmd.slice(0, 7) && dk <= bounds.maxYmd.slice(0, 7)) {
+        if (
+          !effectiveStr ||
+          dk >= effectiveStr.slice(0, 7) ||
+          dk === targetYm
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -1394,6 +1814,15 @@ async function backfillMissingOccurrenceKeys(template) {
   );
 
   const children = rowsToArray(childrenRes);
+  const usedKeys = new Set();
+  for (const child of children) {
+    if (child.recurrence_occurrence_key) {
+      usedKeys.add(String(child.recurrence_occurrence_key));
+      const norm = normalizeOccurrenceKey(child.recurrence_occurrence_key, template.recurrence_type);
+      if (norm) usedKeys.add(norm);
+    }
+  }
+
   for (const child of children) {
     if (child.recurrence_occurrence_key) continue;
     if (!child.due_date) continue;
@@ -1402,14 +1831,19 @@ async function backfillMissingOccurrenceKeys(template) {
       child.due_date,
       template.recurrence_interval,
     );
-    if (!key) continue;
-    await executeSql(
-      `UPDATE bills
-       SET recurrence_occurrence_key = ?,
-           updated_at = ?
-       WHERE id = ?`,
-      [key, nowIso(), child.id],
-    );
+    if (!key || usedKeys.has(String(key))) continue;
+    try {
+      await executeSql(
+        `UPDATE bills
+         SET recurrence_occurrence_key = ?,
+             updated_at = ?
+         WHERE id = ?`,
+        [key, nowIso(), child.id],
+      );
+      usedKeys.add(String(key));
+    } catch (e) {
+      // Unique index collision guard
+    }
   }
 }
 
@@ -1509,13 +1943,12 @@ export async function backfillBillOccurrences(templateId) {
   const currentMonthEnd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(lastDayOfMonth).padStart(2, "0")}`;
 
   let upTo = currentMonthEnd;
+  const templateEndDate = template.recurrence_end_date
+    ? String(template.recurrence_end_date).slice(0, 10)
+    : null;
 
-  if (template.recurrence_end_date) {
-    const recurrenceEndDate = String(template.recurrence_end_date).slice(0, 10);
-
-    if (recurrenceEndDate < upTo) {
-      upTo = recurrenceEndDate;
-    }
+  if (templateEndDate && templateEndDate < upTo) {
+    upTo = templateEndDate;
   }
 
   // Nothing to generate yet.
@@ -1580,20 +2013,29 @@ export async function backfillBillOccurrences(templateId) {
         template.recurrence_interval,
       );
 
-      // Permanently save the recovered key.
-      if (key) {
-        await executeSql(
-          `UPDATE bills
-           SET recurrence_occurrence_key = ?,
-               updated_at = ?
-           WHERE id = ?`,
-          [String(key), nowIso(), child.id],
-        );
+      // Permanently save the recovered key if not already taken.
+      if (key && !existingOccurrenceKeys.has(String(key))) {
+        try {
+          await executeSql(
+            `UPDATE bills
+             SET recurrence_occurrence_key = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+            [String(key), nowIso(), child.id],
+          );
+        } catch (e) {
+          // Ignore unique index collision when duplicate already exists
+        }
       }
     }
 
     if (key) {
-      existingOccurrenceKeys.add(String(key));
+      const rawKey = String(key);
+      existingOccurrenceKeys.add(rawKey);
+      const normKey = normalizeOccurrenceKey(rawKey, template.recurrence_type);
+      if (normKey) {
+        existingOccurrenceKeys.add(normKey);
+      }
     }
   }
 
@@ -1634,8 +2076,8 @@ export async function backfillBillOccurrences(templateId) {
       continue;
     }
 
-    // Safety: never create bills beyond current month end.
-    if (dueDateOnly > currentMonthEnd) {
+    // Safety: never create bills beyond current month end or recurrence end date.
+    if (dueDateOnly > currentMonthEnd || (templateEndDate && dueDateOnly > templateEndDate)) {
       continue;
     }
 
@@ -1660,7 +2102,17 @@ export async function backfillBillOccurrences(templateId) {
     // User explicitly deleted this occurrence.
     // -------------------------------------------------------
 
-    if (deletedOccurrenceKeys.has(key)) {
+    if (
+      isOccurrenceDeletedInDuration({
+        template,
+        occurrenceKey: key,
+        targetDateOnly: dueDateOnly,
+        deletedKeys: deletedOccurrenceKeys,
+        effectiveDateOnly: template.recurrence_effective_date
+          ? String(template.recurrence_effective_date).slice(0, 10)
+          : null,
+      })
+    ) {
       console.log("[backfillBillOccurrences] SKIP DELETED:", {
         templateId: numericTemplateId,
         dueDate: dueDateOnly,
@@ -1671,10 +2123,21 @@ export async function backfillBillOccurrences(templateId) {
     }
 
     // -------------------------------------------------------
-    // Already exists.
+    // Already exists (exact cycle or paid/skipped/active occurrence in duration).
     // -------------------------------------------------------
 
-    if (existingOccurrenceKeys.has(key)) {
+    if (
+      existingOccurrenceKeys.has(key) ||
+      findExistingOccurrenceInDuration({
+        template,
+        targetDateOnly: dueDateOnly,
+        candidateRows: existingChildren,
+        effectiveDateOnly: template.recurrence_effective_date
+          ? String(template.recurrence_effective_date).slice(0, 10)
+          : null,
+        includeTemplate: true,
+      })
+    ) {
       continue;
     }
 
@@ -1806,7 +2269,8 @@ function deduplicateSeriesChildren(children, template) {
   const byCycle = new Map();
   for (const c of children) {
     const dateStr = c.due_date ? String(c.due_date).slice(0, 10) : "";
-    const key = c.recurrence_occurrence_key ||
+    const key =
+      normalizeOccurrenceKey(c.recurrence_occurrence_key, template?.recurrence_type) ||
       (template && dateStr ? getRecurrenceOccurrenceKey(template.recurrence_type, dateStr, template.recurrence_interval) : null) ||
       (dateStr ? dateStr.slice(0, 7) : String(c.id));
 
@@ -1917,15 +2381,20 @@ export async function getBillSeries(templateId) {
     const templateDate = template.due_date ? String(template.due_date).slice(0, 10) : null;
     const deletedKeys = await getDeletedOccurrenceKeys(Number(templateId));
     const overrideChild = dedupedChildren.find(
-      (c) =>
-        (c.due_date && c.due_date.slice(0, 7) === templateMonth) ||
-        (templateKey && c.recurrence_occurrence_key && String(c.recurrence_occurrence_key) === String(templateKey)),
+      (c) => {
+        const normChildKey = normalizeOccurrenceKey(c.recurrence_occurrence_key, template.recurrence_type);
+        return (
+          (c.due_date && c.due_date.slice(0, 7) === templateMonth) ||
+          (templateKey && normChildKey && String(normChildKey) === String(templateKey))
+        );
+      },
     );
     if (overrideChild) activeTemplate = null;
     if (
       overrideChild ||
       (templateKey && deletedKeys.has(String(templateKey))) ||
-      (templateDate && deletedKeys.has(templateDate))
+      (templateDate && deletedKeys.has(templateDate)) ||
+      isAnchorOnlyTemplate(template, dedupedChildren.length > 0)
     ) {
       activeTemplate = null;
     }
@@ -1958,6 +2427,10 @@ export async function getBillSeries(templateId) {
     const isPartiallyPaid = roundedPaid > 0 && !isCompletelyPaid;
     return {
       ...bill,
+      _templateId: template.id,
+      _templateRecurrenceType: template.recurrence_type || bill.recurrence_type || null,
+      _templateAnchorDate:
+        template.recurrence_effective_date || template.due_date || null,
       paid_amount: paidAmount,
       total_paid: paidAmount,
       remaining_amount: Math.max(0, Math.round(roundedAmount - roundedPaid) / 100),
@@ -2062,6 +2535,10 @@ export async function getBillSeriesMultiple(templateIds) {
       const computed = computeBillStatus(bill, todayStr());
       return {
         ...bill,
+        _templateId: template.id,
+        _templateRecurrenceType: template.recurrence_type || bill.recurrence_type || null,
+        _templateAnchorDate:
+          template.recurrence_effective_date || template.due_date || null,
         paid_amount: paidAmount,
         total_paid: paidAmount,
         remaining_amount: Math.max(0, Math.round(roundedAmount - roundedPaid) / 100),
@@ -2088,15 +2565,20 @@ export async function getBillSeriesMultiple(templateIds) {
         const templateDate = template.due_date ? String(template.due_date).slice(0, 10) : null;
         const deletedKeys = await getDeletedOccurrenceKeys(Number(templateId));
         const overrideChild = dedupedChildren.find(
-          (c) =>
-            (c.due_date && c.due_date.slice(0, 7) === templateMonth) ||
-            (templateKey && c.recurrence_occurrence_key && String(c.recurrence_occurrence_key) === String(templateKey)),
+          (c) => {
+            const normChildKey = normalizeOccurrenceKey(c.recurrence_occurrence_key, template.recurrence_type);
+            return (
+              (c.due_date && c.due_date.slice(0, 7) === templateMonth) ||
+              (templateKey && normChildKey && String(normChildKey) === String(templateKey))
+            );
+          },
         );
         if (overrideChild) activeTemplate = null;
         if (
           overrideChild ||
           (templateKey && deletedKeys.has(String(templateKey))) ||
-          (templateDate && deletedKeys.has(templateDate))
+          (templateDate && deletedKeys.has(templateDate)) ||
+          isAnchorOnlyTemplate(template, dedupedChildren.length > 0)
         ) {
           activeTemplate = null;
         }
@@ -2391,11 +2873,16 @@ export async function getBillsForCurrentMonth(options = {}) {
     if (!thisMonthDate) {
       const allBills = allRaw;
       const deletedKeys = await getDeletedOccurrenceKeys(Number(template.id));
+      const hasChildrenForTemplate = allBills.some(
+        (b) => Number(b.parent_bill_id) === Number(template.id) && !b.deleted_at,
+      );
+      const isTemplateAnchorOnly = isAnchorOnlyTemplate(template, hasChildrenForTemplate);
+
       const seriesOccurrences = allBills
         .filter(
           (b) =>
             (Number(b.parent_bill_id) === Number(template.id) ||
-              Number(b.id) === Number(template.id)) &&
+              (Number(b.id) === Number(template.id) && !isTemplateAnchorOnly)) &&
             !b.deleted_at,
         )
         .filter((b) => {
@@ -2433,8 +2920,16 @@ export async function getBillsForCurrentMonth(options = {}) {
       if (overdueOccurrence) {
         result.push({
           ...overdueOccurrence,
+          recurrence_end_date:
+            overdueOccurrence.recurrence_end_date ||
+            (template.recurrence_end_date
+              ? String(template.recurrence_end_date).slice(0, 10)
+              : null),
           status: BILL_STATUS.OVERDUE,
           _templateId: template.id,
+          _templateRecurrenceType: template.recurrence_type || null,
+          _templateAnchorDate:
+            template.recurrence_effective_date || template.due_date || null,
           _isRecurringSeries: true,
         });
       } else {
@@ -2450,11 +2945,29 @@ export async function getBillsForCurrentMonth(options = {}) {
           (templateDateKey && deletedKeys.has(templateDateKey)) ||
           (templateRecKey && deletedKeys.has(String(templateRecKey)));
 
-        const target = upcomingOccurrence || (!isTemplateDeleted ? normalizeBill(template) : null);
+        const latestSeriesFallback =
+          seriesOccurrences
+            .slice()
+            .sort((a, b) => (b.due_date || "").localeCompare(a.due_date || ""))[0] || null;
+        const target =
+          upcomingOccurrence ||
+          (isTemplateAnchorOnly
+            ? latestSeriesFallback
+            : !isTemplateDeleted
+              ? normalizeBill(template)
+              : null);
         if (target) {
           result.push({
             ...target,
+            recurrence_end_date:
+              target.recurrence_end_date ||
+              (template.recurrence_end_date
+                ? String(template.recurrence_end_date).slice(0, 10)
+                : null),
             _templateId: template.id,
+            _templateRecurrenceType: template.recurrence_type || null,
+            _templateAnchorDate:
+              template.recurrence_effective_date || template.due_date || null,
             _isRecurringSeries: true,
           });
         }
@@ -2491,9 +3004,15 @@ export async function getBillsForCurrentMonth(options = {}) {
 
       const deletedKeys = await getDeletedOccurrenceKeys(Number(template.id));
 
-      wasIntentionallyDeleted =
-        (occurrenceKey && deletedKeys.has(String(occurrenceKey))) ||
-        (thisMonthDate && deletedKeys.has(String(thisMonthDate)));
+      wasIntentionallyDeleted = isOccurrenceDeletedInDuration({
+        template,
+        occurrenceKey,
+        targetDateOnly: thisMonthDate,
+        deletedKeys,
+        effectiveDateOnly: template.recurrence_effective_date
+          ? String(template.recurrence_effective_date).slice(0, 10)
+          : null,
+      });
 
       console.log("[getBillsForCurrentMonth] DELETION CHECK:", {
         templateId: template.id,
@@ -2517,21 +3036,25 @@ export async function getBillsForCurrentMonth(options = {}) {
         occurrenceKey,
       });
 
-      // Remove any stale/recreated occurrence from DB.
-      const staleResult = await executeSql(
-        `DELETE FROM bills
-         WHERE parent_bill_id = ?
-           AND (
-             recurrence_occurrence_key = ?
-             OR due_date = ?
-           )`,
-        [Number(template.id), String(occurrenceKey), thisMonthDate],
-      );
+      // Remove any stale/recreated occurrence from DB (web-shim-safe by id).
+      const staleChildren = allBills.filter((b) => {
+        if (Number(b.parent_bill_id) !== Number(template.id)) return false;
+        if (isBillSettledOrSkipped(b)) return false;
+        const bNormKey = normalizeOccurrenceKey(b.recurrence_occurrence_key, template.recurrence_type);
+        const bDate = b.due_date ? String(b.due_date).slice(0, 10) : "";
+        return (
+          (occurrenceKey && bNormKey === String(occurrenceKey)) ||
+          (thisMonthDate && bDate === thisMonthDate)
+        );
+      });
+      for (const staleChild of staleChildren) {
+        await executeSql(`DELETE FROM bills WHERE id = ?`, [staleChild.id]);
+      }
 
       console.log(
         "[getBillsForCurrentMonth] STALE DELETED OCCURRENCE REMOVED:",
         {
-          rowsAffected: staleResult.rowsAffected,
+          rowsAffected: staleChildren.length,
           templateId: template.id,
           occurrenceKey,
           dueDate: thisMonthDate,
@@ -2541,71 +3064,69 @@ export async function getBillsForCurrentMonth(options = {}) {
       occurrenceRow = null;
     } else {
       // ========================================================
-      // NORMAL OCCURRENCE LOOKUP
+      // NORMAL & DURATION-AWARE OCCURRENCE LOOKUP
       // ========================================================
-
-      occurrenceRow = allBills.find(
-        (b) =>
-          Number(b.parent_bill_id) === Number(template.id) &&
-          !b.deleted_at &&
-          String(b.recurrence_occurrence_key || "") === String(occurrenceKey),
+      const templateChildren = allBills.filter(
+        (b) => Number(b.parent_bill_id) === Number(template.id) && !b.deleted_at,
       );
+      const effectiveDateForLookup = template.recurrence_effective_date
+        ? String(template.recurrence_effective_date).slice(0, 10)
+        : null;
 
-      // ========================================================
-      // EXISTING OCCURRENCE
-      // ========================================================
+      occurrenceRow = findExistingOccurrenceInDuration({
+        template,
+        targetDateOnly: thisMonthDate,
+        candidateRows: templateChildren,
+        effectiveDateOnly: effectiveDateForLookup,
+        includeTemplate: false,
+      });
 
       if (occurrenceRow) {
+        const matchedDate = occurrenceRow.due_date
+          ? String(occurrenceRow.due_date).slice(0, 10)
+          : "";
         occurrenceRow = normalizeBill(occurrenceRow);
+
+        // Give old same-month occurrence without a key its permanent key.
+        if (
+          occurrenceRow &&
+          !occurrenceRow.recurrence_occurrence_key &&
+          occurrenceKey &&
+          matchedDate &&
+          thisMonthDate &&
+          matchedDate.slice(0, 7) === thisMonthDate.slice(0, 7)
+        ) {
+          await executeSql(
+            `UPDATE bills
+             SET recurrence_occurrence_key = ?,
+                 updated_at = ?
+             WHERE id = ?`,
+            [String(occurrenceKey), nowIso(), occurrenceRow.id],
+          );
+
+          occurrenceRow.recurrence_occurrence_key = String(occurrenceKey);
+        }
       }
 
       // ========================================================
-      // TEMPLATE ITSELF IS THIS MONTH
+      // TEMPLATE ITSELF IS THIS MONTH / DURATION
       // ========================================================
       else if (
-        template.due_date &&
-        (template.due_date.slice(0, 10) === thisMonthDate ||
-          (occurrenceKey &&
-            getRecurrenceOccurrenceKey(
-              template.recurrence_type,
-              template.due_date,
-              template.recurrence_interval,
-            ) === occurrenceKey))
+        findExistingOccurrenceInDuration({
+          template,
+          targetDateOnly: thisMonthDate,
+          candidateRows: templateChildren,
+          effectiveDateOnly: effectiveDateForLookup,
+          includeTemplate: true,
+        })
       ) {
         occurrenceRow = normalizeBill(template);
-      }
+      } else {
+        const effectiveDateOnly = String(
+          template.recurrence_effective_date || template.due_date || "",
+        ).slice(0, 10);
 
-      // ========================================================
-      // OLD OCCURRENCE WITHOUT KEY
-      // ========================================================
-      else {
-        occurrenceRow = allBills.find(
-          (b) =>
-            Number(b.parent_bill_id) === Number(template.id) &&
-            !b.deleted_at &&
-            b.due_date?.slice(0, 10) === thisMonthDate,
-        );
-
-        if (occurrenceRow) {
-          occurrenceRow = normalizeBill(occurrenceRow);
-
-          // Give old occurrence its permanent key.
-          if (
-            occurrenceRow &&
-            !occurrenceRow.recurrence_occurrence_key &&
-            occurrenceKey
-          ) {
-            await executeSql(
-              `UPDATE bills
-               SET recurrence_occurrence_key = ?,
-                   updated_at = ?
-               WHERE id = ?`,
-              [String(occurrenceKey), nowIso(), occurrenceRow.id],
-            );
-
-            occurrenceRow.recurrence_occurrence_key = String(occurrenceKey);
-          }
-        } else {
+        if (!effectiveDateOnly || thisMonthDate >= effectiveDateOnly) {
           // ======================================================
           // CREATE ONLY IF NOT INTENTIONALLY DELETED
           // ======================================================
@@ -2681,8 +3202,16 @@ export async function getBillsForCurrentMonth(options = {}) {
 
     result.push({
       ...occurrenceRow,
+      recurrence_end_date:
+        occurrenceRow.recurrence_end_date ||
+        (template.recurrence_end_date
+          ? String(template.recurrence_end_date).slice(0, 10)
+          : null),
 
       _templateId: template.id,
+      _templateRecurrenceType: template.recurrence_type || null,
+      _templateAnchorDate:
+        template.recurrence_effective_date || template.due_date || null,
 
       _isRecurringSeries: true,
     });
@@ -2799,6 +3328,72 @@ export async function getBills({
  * If both duplicates are unpaid, safely soft-deletes the unlinked redundant duplicate row.
  * This guarantees existing databases never present duplicate bills or allow duplicate payments.
  */
+function scoreDuplicateCandidate(bill, linksCount, templateDueDay) {
+  const isPaid = Number(bill.is_paid) === 1 || bill.status === BILL_STATUS.PAID ? 1 : 0;
+  if (isPaid) return 4;
+  const hasPartialOrLinks =
+    bill.status === "partially_paid" || linksCount > 0 || Boolean(bill.linked_transaction_id);
+  if (hasPartialOrLinks) return 3;
+  if (bill.status === BILL_STATUS.SKIPPED) return 2;
+  const dueDay = bill.due_date ? String(bill.due_date).slice(8, 10) : null;
+  if (templateDueDay && dueDay === templateDueDay) return 1;
+  return 0;
+}
+
+async function deduplicateOccurrenceGroup({
+  group,
+  templateDueDay,
+  linkCountByBill,
+  softDeleteDuplicate,
+}) {
+  if (!Array.isArray(group) || group.length <= 1) return;
+
+  const sorted = [...group].sort((a, b) => {
+    const scoreDiff =
+      scoreDuplicateCandidate(
+        b,
+        linkCountByBill.get(Number(b.id)) || 0,
+        templateDueDay,
+      ) -
+      scoreDuplicateCandidate(
+        a,
+        linkCountByBill.get(Number(a.id)) || 0,
+        templateDueDay,
+      );
+    if (scoreDiff !== 0) return scoreDiff;
+    return (b.id || 0) - (a.id || 0);
+  });
+
+  const [keep, ...extras] = sorted;
+  const keepIsPaid =
+    Number(keep.is_paid) === 1 || keep.status === BILL_STATUS.PAID;
+
+  for (const extra of extras) {
+    const extraLinks = linkCountByBill.get(Number(extra.id)) || 0;
+    if (isUntouchedUnpaidChild(extra, extraLinks)) {
+      await softDeleteDuplicate(extra);
+    } else if (
+      keepIsPaid &&
+      Number(extra.is_paid) !== 1 &&
+      extra.status !== BILL_STATUS.SKIPPED
+    ) {
+      await executeSql(
+        `UPDATE bills SET status = ?, is_paid = 1, paid_at = ?, linked_transaction_id = ?, updated_at = ? WHERE id = ?`,
+        [
+          BILL_STATUS.PAID,
+          keep.paid_at || nowIso(),
+          keep.linked_transaction_id,
+          nowIso(),
+          extra.id,
+        ],
+      );
+      if (keep.linked_transaction_id) {
+        await addTransactionToBill(extra.id, keep.linked_transaction_id);
+      }
+    }
+  }
+}
+
 export async function healDuplicateBills() {
   try {
     const templatesRes = await executeSql(
@@ -2807,27 +3402,64 @@ export async function healDuplicateBills() {
     );
     const templates = rowsToArray(templatesRes);
 
+    const allChildrenRes = await executeSql(
+      `SELECT * FROM bills WHERE parent_bill_id IS NOT NULL AND deleted_at IS NULL`,
+      []
+    );
+    const allChildren = rowsToArray(allChildrenRes);
+    if (!allChildren.length) return;
+
+    const allChildIds = allChildren.map((c) => c.id);
+    const allTemplateIds = templates.map((t) => t.id);
+    const allLinks = await fetchLinksForBillIds([...allChildIds, ...allTemplateIds]);
+    const linkCountByBill = new Map();
+    for (const link of allLinks) {
+      const bid = Number(link.bill_id);
+      linkCountByBill.set(bid, (linkCountByBill.get(bid) || 0) + 1);
+    }
+
+    const childrenByTemplate = new Map();
+    for (const child of allChildren) {
+      const pid = Number(child.parent_bill_id);
+      if (!childrenByTemplate.has(pid)) childrenByTemplate.set(pid, []);
+      childrenByTemplate.get(pid).push(child);
+    }
+
     for (const template of templates) {
       if (!template.due_date) continue;
       const templateDate = String(template.due_date).slice(0, 10);
       const templateMonth = templateDate.slice(0, 7);
+      const templateDueDay = templateDate.length >= 10 ? templateDate.slice(8, 10) : null;
       const templateKey = getRecurrenceOccurrenceKey(
         template.recurrence_type,
         templateDate,
         template.recurrence_interval
       );
 
-      const childrenRes = await executeSql(
-        `SELECT * FROM bills WHERE parent_bill_id = ? AND deleted_at IS NULL`,
-        [template.id]
-      );
-      const children = rowsToArray(childrenRes);
+      let children = childrenByTemplate.get(Number(template.id)) || [];
       if (!children.length) continue;
 
+      if (template.recurrence_end_date) {
+        children = await pruneChildrenPastEndDate({
+          existingChildren: children,
+          linksByBill: linkCountByBill,
+          endDate: template.recurrence_end_date,
+        });
+        childrenByTemplate.set(Number(template.id), children);
+        if (!children.length) continue;
+      }
+
       const childrenByCycle = new Map();
+      const rawOccupiedKeys = new Set(
+        children
+          .map((c) => (c.recurrence_occurrence_key ? String(c.recurrence_occurrence_key) : null))
+          .filter(Boolean)
+      );
+
       for (const child of children) {
         const cDate = child.due_date ? String(child.due_date).slice(0, 10) : "";
-        const cKey = child.recurrence_occurrence_key ||
+        const cKey =
+          normalizeOccurrenceKey(child.recurrence_occurrence_key, template.recurrence_type) ||
           (cDate ? getRecurrenceOccurrenceKey(template.recurrence_type, cDate, template.recurrence_interval) : null) ||
           (cDate ? cDate.slice(0, 7) : String(child.id));
         if (!cKey) continue;
@@ -2844,17 +3476,32 @@ export async function healDuplicateBills() {
         return false;
       };
 
+      const softDeleteDuplicate = async (billRow) => {
+        const ts = nowIso();
+        await executeSql(
+          `UPDATE bills SET deleted_at = ?, updated_at = ? WHERE id = ?`,
+          [ts, ts, billRow.id]
+        );
+        billRow.deleted_at = ts;
+        if (billRow.recurrence_occurrence_key) {
+          rawOccupiedKeys.delete(String(billRow.recurrence_occurrence_key));
+        }
+      };
+
       for (const [cKey, group] of childrenByCycle.entries()) {
         const isTemplateCycle = isTemplateCycleMatch(cKey, group[0].due_date);
 
         if (isTemplateCycle) {
-          const anyPaid = Number(template.is_paid) === 1 || template.status === BILL_STATUS.PAID ||
+          const anyPaid =
+            Number(template.is_paid) === 1 ||
+            template.status === BILL_STATUS.PAID ||
             group.some((c) => Number(c.is_paid) === 1 || c.status === BILL_STATUS.PAID);
 
           if (anyPaid) {
-            const paidItem = (Number(template.is_paid) === 1 || template.status === BILL_STATUS.PAID)
-              ? template
-              : group.find((c) => Number(c.is_paid) === 1 || c.status === BILL_STATUS.PAID);
+            const paidItem =
+              Number(template.is_paid) === 1 || template.status === BILL_STATUS.PAID
+                ? template
+                : group.find((c) => Number(c.is_paid) === 1 || c.status === BILL_STATUS.PAID);
 
             const paidTxId = paidItem?.linked_transaction_id || null;
             const paidAt = paidItem?.paid_at || nowIso();
@@ -2871,12 +3518,9 @@ export async function healDuplicateBills() {
 
             for (const child of group) {
               if (Number(child.is_paid) !== 1) {
-                const links = rowsToArray(await executeSql(`SELECT * FROM bill_linked_transactions WHERE bill_id = ?`, [child.id]));
-                if (links.length === 0 && !child.linked_transaction_id) {
-                  await executeSql(
-                    `UPDATE bills SET deleted_at = ?, updated_at = ? WHERE id = ?`,
-                    [nowIso(), nowIso(), child.id]
-                  );
+                const linksCount = linkCountByBill.get(Number(child.id)) || 0;
+                if (linksCount === 0 && !child.linked_transaction_id) {
+                  await softDeleteDuplicate(child);
                 } else {
                   await executeSql(
                     `UPDATE bills SET status = ?, is_paid = 1, paid_at = ?, linked_transaction_id = ?, updated_at = ? WHERE id = ?`,
@@ -2890,49 +3534,108 @@ export async function healDuplicateBills() {
             }
           } else {
             for (const child of group) {
-              const links = rowsToArray(await executeSql(`SELECT * FROM bill_linked_transactions WHERE bill_id = ?`, [child.id]));
-              if (links.length === 0 && !child.linked_transaction_id) {
-                await executeSql(
-                  `UPDATE bills SET deleted_at = ?, updated_at = ? WHERE id = ?`,
-                  [nowIso(), nowIso(), child.id]
-                );
+              const linksCount = linkCountByBill.get(Number(child.id)) || 0;
+              if (isUntouchedUnpaidChild(child, linksCount)) {
+                await softDeleteDuplicate(child);
               }
             }
           }
         } else if (group.length > 1) {
-          const paidChild = group.find((c) => Number(c.is_paid) === 1 || c.status === BILL_STATUS.PAID);
-          if (paidChild) {
-            for (const child of group) {
-              if (child.id === paidChild.id) continue;
-              const links = rowsToArray(await executeSql(`SELECT * FROM bill_linked_transactions WHERE bill_id = ?`, [child.id]));
-              if (links.length === 0 && !child.linked_transaction_id) {
-                await executeSql(
-                  `UPDATE bills SET deleted_at = ?, updated_at = ? WHERE id = ?`,
-                  [nowIso(), nowIso(), child.id]
-                );
-              } else {
-                await executeSql(
-                  `UPDATE bills SET status = ?, is_paid = 1, paid_at = ?, linked_transaction_id = ?, updated_at = ? WHERE id = ?`,
-                  [BILL_STATUS.PAID, paidChild.paid_at || nowIso(), paidChild.linked_transaction_id, nowIso(), child.id]
-                );
-                if (paidChild.linked_transaction_id) {
-                  await addTransactionToBill(child.id, paidChild.linked_transaction_id);
-                }
-              }
-            }
-          } else {
-            const [keep, ...extras] = group;
-            for (const extra of extras) {
-              const links = rowsToArray(await executeSql(`SELECT * FROM bill_linked_transactions WHERE bill_id = ?`, [extra.id]));
-              if (links.length === 0 && !extra.linked_transaction_id) {
-                await executeSql(
-                  `UPDATE bills SET deleted_at = ?, updated_at = ? WHERE id = ?`,
-                  [nowIso(), nowIso(), extra.id]
-                );
-              }
+          await deduplicateOccurrenceGroup({
+            group,
+            templateDueDay,
+            linkCountByBill,
+            softDeleteDuplicate,
+          });
+        }
+
+        // Safely migrate legacy keys (e.g. "bi_monthly:2026-10-01:1" -> "2026-10") on surviving rows
+        const activeInGroup = group.filter((c) => !c.deleted_at);
+        if (activeInGroup.length === 1) {
+          const survivor = activeInGroup[0];
+          if (
+            cKey &&
+            survivor.recurrence_occurrence_key &&
+            String(survivor.recurrence_occurrence_key) !== String(cKey) &&
+            !rawOccupiedKeys.has(String(cKey))
+          ) {
+            try {
+              await executeSql(
+                `UPDATE bills SET recurrence_occurrence_key = ?, updated_at = ? WHERE id = ?`,
+                [String(cKey), nowIso(), survivor.id]
+              );
+              rawOccupiedKeys.delete(String(survivor.recurrence_occurrence_key));
+              rawOccupiedKeys.add(String(cKey));
+              survivor.recurrence_occurrence_key = String(cKey);
+            } catch (e) {
+              // Unique constraint guard
             }
           }
         }
+      }
+
+      // Duration-level deduplication: if a paid, partially paid, linked, or skipped
+      // occurrence (or multiple active occurrences) already exists within the same
+      // recurrence duration window, soft-delete any untouched unpaid duplicate rows
+      // in that duration while preserving pre-effective rule history.
+      const effectiveStr = template.recurrence_effective_date
+        ? String(template.recurrence_effective_date).slice(0, 10)
+        : null;
+      const effectiveYm = effectiveStr ? effectiveStr.slice(0, 7) : null;
+      const remainingChildren = children.filter((c) => !c.deleted_at);
+      const templateLinks = linkCountByBill.get(Number(template.id)) || 0;
+      const templateDurationBounds = getRecurrenceDurationBounds(
+        template.recurrence_type,
+        templateDate,
+        templateDate,
+        template.recurrence_interval,
+      );
+      const templateDurationSettledOrSkipped =
+        templateDurationBounds &&
+        !isAnchorOnlyTemplate(template, remainingChildren.length > 0) &&
+        isBillSettledOrSkipped(template, templateLinks);
+
+      const childrenByDuration = new Map();
+      for (const child of remainingChildren) {
+        const cDate = child.due_date ? String(child.due_date).slice(0, 10) : "";
+        if (!cDate) continue;
+        if (effectiveYm && cDate.slice(0, 7) < effectiveYm) continue;
+
+        const durationBounds = getRecurrenceDurationBounds(
+          template.recurrence_type,
+          cDate,
+          templateDate,
+          template.recurrence_interval,
+        );
+        const durationKey = durationBounds?.periodKey;
+        if (!durationKey) continue;
+
+        if (!childrenByDuration.has(durationKey)) {
+          childrenByDuration.set(durationKey, []);
+        }
+        childrenByDuration.get(durationKey).push(child);
+      }
+
+      for (const [durationKey, group] of childrenByDuration.entries()) {
+        if (
+          templateDurationSettledOrSkipped &&
+          templateDurationBounds.periodKey === durationKey
+        ) {
+          for (const child of group) {
+            const childLinks = linkCountByBill.get(Number(child.id)) || 0;
+            if (isUntouchedUnpaidChild(child, childLinks)) {
+              await softDeleteDuplicate(child);
+            }
+          }
+          continue;
+        }
+
+        await deduplicateOccurrenceGroup({
+          group,
+          templateDueDay,
+          linkCountByBill,
+          softDeleteDuplicate,
+        });
       }
     }
   } catch (err) {
@@ -2989,7 +3692,8 @@ function deduplicateBillsForSummary(bills) {
 
     const templateId = Number(b.parent_bill_id || b.id);
     const dateStr = b.due_date ? String(b.due_date).slice(0, 10) : "";
-    const cycleKey = b.recurrence_occurrence_key ||
+    const cycleKey =
+      normalizeOccurrenceKey(b.recurrence_occurrence_key, b.recurrence_type) ||
       (b.recurrence_type && dateStr ? getRecurrenceOccurrenceKey(b.recurrence_type, dateStr, b.recurrence_interval) : null) ||
       dateStr.slice(0, 7) ||
       String(b.id);
@@ -3385,11 +4089,7 @@ async function _ensureNextOccurrence(templateId) {
   // ---------------------------------------------------------
 
   const existingRes = await executeSql(
-    `SELECT
-         id,
-         due_date,
-         recurrence_occurrence_key,
-         deleted_at
+    `SELECT *
        FROM bills
        WHERE parent_bill_id = ?`,
     [templateId],
@@ -3405,7 +4105,10 @@ async function _ensureNextOccurrence(templateId) {
     }
 
     if (row.recurrence_occurrence_key) {
-      existingKeys.add(String(row.recurrence_occurrence_key));
+      const rawKey = String(row.recurrence_occurrence_key);
+      existingKeys.add(rawKey);
+      const normKey = normalizeOccurrenceKey(rawKey, template.recurrence_type);
+      if (normKey) existingKeys.add(normKey);
     } else if (row.due_date) {
       const key = getRecurrenceOccurrenceKey(
         template.recurrence_type,
@@ -3423,6 +4126,7 @@ async function _ensureNextOccurrence(templateId) {
   // ---------------------------------------------------------
 
   let nextDueDate = null;
+  let nextOccurrenceKey = null;
 
   for (const dueDate of allDates) {
     const dueDateOnly = String(dueDate).slice(0, 10);
@@ -3453,14 +4157,32 @@ async function _ensureNextOccurrence(templateId) {
 
     // Skip if intentionally deleted.
     if (
-      (occurrenceKey && deletedKeys.has(String(occurrenceKey))) ||
-      deletedKeys.has(dueDateOnly)
+      isOccurrenceDeletedInDuration({
+        template,
+        occurrenceKey,
+        targetDateOnly: dueDateOnly,
+        deletedKeys,
+        effectiveDateOnly: template.recurrence_effective_date
+          ? String(template.recurrence_effective_date).slice(0, 10)
+          : null,
+      })
     ) {
       continue;
     }
 
-    // Already exists.
-    if (occurrenceKey && existingKeys.has(String(occurrenceKey))) {
+    // Already exists (exact cycle or paid/skipped/active occurrence in duration).
+    if (
+      (occurrenceKey && existingKeys.has(String(occurrenceKey))) ||
+      findExistingOccurrenceInDuration({
+        template,
+        targetDateOnly: dueDateOnly,
+        candidateRows: existingRows,
+        effectiveDateOnly: template.recurrence_effective_date
+          ? String(template.recurrence_effective_date).slice(0, 10)
+          : null,
+        includeTemplate: true,
+      })
+    ) {
       continue;
     }
 
@@ -3475,6 +4197,7 @@ async function _ensureNextOccurrence(templateId) {
       continue;
     }
     nextDueDate = dueDateOnly;
+    nextOccurrenceKey = occurrenceKey;
 
     break;
   }
@@ -3530,7 +4253,7 @@ async function _ensureNextOccurrence(templateId) {
     is_paid: 0,
     linked_transaction_id: null,
     parent_bill_id: templateId,
-    recurrence_occurrence_key: occurrenceKey,
+    recurrence_occurrence_key: nextOccurrenceKey,
   });
 
   // Trigger Bill Generated Notification if enabled
@@ -3920,6 +4643,233 @@ export async function unskipBill(billId) {
   emitBillsChanged();
 }
 
+async function preserveTemplateOccurrenceOnCycleChange({
+  existing,
+  existingChildren,
+  linksByBill,
+  oldDueDate,
+  oldCycleKey,
+}) {
+  const templateLinks = linksByBill.get(Number(existing.id)) || [];
+  const hasOwnOccurrenceState =
+    Number(existing.is_paid) === 1 ||
+    existing.status === BILL_STATUS.PAID ||
+    existing.status === "partially_paid" ||
+    existing.status === BILL_STATUS.SKIPPED ||
+    Boolean(existing.linked_transaction_id) ||
+    templateLinks.length > 0;
+
+  if (!hasOwnOccurrenceState) {
+    return false;
+  }
+
+  const oldMonth = oldDueDate.slice(0, 7);
+  let targetChild = existingChildren.find((c) => {
+    const cNormKey = normalizeOccurrenceKey(c.recurrence_occurrence_key, existing.recurrence_type);
+    const cMonth = c.due_date ? String(c.due_date).slice(0, 7) : null;
+    return (
+      (oldCycleKey && cNormKey && String(cNormKey) === String(oldCycleKey)) ||
+      (cMonth && cMonth === oldMonth)
+    );
+  });
+
+  if (!targetChild) {
+    const preservedId = await _insertBill({
+      name: existing.name,
+      amount: existing.amount,
+      due_date: oldDueDate,
+      status: existing.status,
+      is_recurring: 0,
+      recurrence_type: null,
+      recurrence_interval: 1,
+      recurrence_end_date: null,
+      category_id: existing.category_id,
+      source_id: existing.source_id,
+      reminder_days_before: existing.reminder_days_before,
+      auto_pay: existing.auto_pay,
+      notes: existing.notes,
+      attachment_url: existing.attachment_url,
+      paid_at: existing.paid_at,
+      is_paid: existing.is_paid,
+      linked_transaction_id: existing.linked_transaction_id,
+      parent_bill_id: existing.id,
+      recurrence_occurrence_key: oldCycleKey,
+      recurrence_effective_date: existing.recurrence_effective_date || oldDueDate,
+    });
+    targetChild = {
+      id: preservedId,
+      due_date: oldDueDate,
+      status: existing.status,
+      is_paid: existing.is_paid,
+      paid_at: existing.paid_at,
+      linked_transaction_id: existing.linked_transaction_id,
+      parent_bill_id: existing.id,
+      recurrence_occurrence_key: oldCycleKey,
+    };
+    existingChildren.push(targetChild);
+  }
+
+  for (const link of templateLinks) {
+    await addTransactionToBill(targetChild.id, link.transaction_id);
+    await executeSql(
+      `UPDATE transactions SET bill_id = ? WHERE id = ? AND bill_id = ?`,
+      [targetChild.id, link.transaction_id, existing.id],
+    );
+  }
+  if (templateLinks.length > 0) {
+    await executeSql(
+      `DELETE FROM bill_linked_transactions WHERE bill_id = ?`,
+      [existing.id],
+    );
+  }
+  if (existing.linked_transaction_id) {
+    await addTransactionToBill(targetChild.id, existing.linked_transaction_id);
+    await executeSql(
+      `UPDATE transactions SET bill_id = ? WHERE id = ? AND bill_id = ?`,
+      [targetChild.id, existing.linked_transaction_id, existing.id],
+    );
+  }
+
+  return true;
+}
+
+function isUntouchedUnpaidChild(child, linksCount = 0) {
+  return !isBillSettledOrSkipped(child, linksCount);
+}
+
+async function pruneChildrenPastEndDate({
+  existingChildren,
+  linksByBill,
+  endDate,
+}) {
+  if (!endDate || !Array.isArray(existingChildren) || !existingChildren.length) {
+    return existingChildren || [];
+  }
+
+  const normalizedEndDate = String(endDate).slice(0, 10);
+  const keptChildren = [];
+  const ts = nowIso();
+
+  for (const child of existingChildren) {
+    if (!child || child.deleted_at) continue;
+    const childDate = child.due_date ? String(child.due_date).slice(0, 10) : null;
+    const linkEntry = linksByBill ? linksByBill.get(Number(child.id)) : 0;
+    const linksCount = Array.isArray(linkEntry) ? linkEntry.length : Number(linkEntry || 0);
+
+    if (
+      childDate &&
+      childDate > normalizedEndDate &&
+      isUntouchedUnpaidChild(child, linksCount)
+    ) {
+      await executeSql(
+        `UPDATE bills SET deleted_at = ?, updated_at = ? WHERE id = ?`,
+        [ts, ts, child.id],
+      );
+      child.deleted_at = ts;
+      continue;
+    }
+
+    keptChildren.push(child);
+  }
+
+  return keptChildren;
+}
+
+async function alignCurrentAndFutureUnpaidChildren({
+  existing,
+  existingChildren,
+  linksByBill,
+  newDueDate,
+  newRecurrenceType,
+  newEndDate,
+}) {
+  const today = todayStr();
+  const currentMonthStart = `${today.slice(0, 7)}-01`;
+  let maxChildDate = `${today.slice(0, 7)}-31`;
+  for (const child of existingChildren) {
+    if (child.due_date) {
+      const cd = String(child.due_date).slice(0, 10);
+      if (cd > maxChildDate) maxChildDate = cd;
+    }
+  }
+  const probeDates = generateOccurrenceDates(
+    {
+      is_recurring: 1,
+      recurrence_type: newRecurrenceType,
+      due_date: newDueDate,
+      recurrence_end_date: newEndDate || null,
+    },
+    maxChildDate,
+  );
+  const alignByCycleKey = new Map();
+  for (const d of probeDates) {
+    const key = getRecurrenceOccurrenceKey(newRecurrenceType, d, 1);
+    if (key) alignByCycleKey.set(String(key), String(d).slice(0, 10));
+  }
+
+  for (const child of existingChildren) {
+    const cDate = child.due_date ? String(child.due_date).slice(0, 10) : null;
+    if (!cDate || cDate < currentMonthStart) continue;
+
+    const childLinks = linksByBill.get(Number(child.id)) || [];
+    if (!isUntouchedUnpaidChild(child, childLinks.length)) continue;
+
+    const cKey =
+      normalizeOccurrenceKey(child.recurrence_occurrence_key, existing.recurrence_type) ||
+      getRecurrenceOccurrenceKey(existing.recurrence_type, cDate, existing.recurrence_interval);
+    if (!cKey || !alignByCycleKey.has(String(cKey))) continue;
+
+    const targetDate = alignByCycleKey.get(String(cKey));
+    if (targetDate && targetDate !== cDate) {
+      const nextStatus = computeBillStatus(
+        { ...child, due_date: targetDate, status: BILL_STATUS.PENDING, is_paid: 0 },
+        today,
+      );
+      await executeSql(
+        `UPDATE bills SET due_date = ?, status = ?, updated_at = ? WHERE id = ?`,
+        [targetDate, nextStatus || BILL_STATUS.PENDING, nowIso(), child.id],
+      );
+      child.due_date = targetDate;
+      child.status = nextStatus || BILL_STATUS.PENDING;
+    }
+  }
+}
+
+async function clearFutureDeletedOccurrences(templateId, effectiveDate, recurrenceType) {
+  if (!effectiveDate) return;
+  const rows = rowsToArray(
+    await executeSql(
+      `SELECT recurrence_occurrence_key FROM bill_deleted_occurrences WHERE parent_bill_id = ?`,
+      [Number(templateId)],
+    ),
+  );
+  const effDate = String(effectiveDate).slice(0, 10);
+  const effMonth = effDate.slice(0, 7);
+  const effYear = effDate.slice(0, 4);
+
+  for (const row of rows) {
+    const rawKey = row?.recurrence_occurrence_key;
+    if (!rawKey) continue;
+    const norm = normalizeOccurrenceKey(rawKey, recurrenceType);
+    let isAtOrAfterEffective = false;
+    if (/^\d{4}$/.test(norm)) {
+      isAtOrAfterEffective = norm >= effYear;
+    } else if (/^\d{4}-\d{2}$/.test(norm)) {
+      isAtOrAfterEffective = norm >= effMonth;
+    } else if (/^W:\d{4}-\d{2}-\d{2}$/.test(norm)) {
+      isAtOrAfterEffective = norm.slice(2) >= effDate;
+    } else if (/^\d{4}-\d{2}-\d{2}$/.test(norm)) {
+      isAtOrAfterEffective = norm >= effDate;
+    }
+    if (isAtOrAfterEffective) {
+      await executeSql(
+        `DELETE FROM bill_deleted_occurrences WHERE parent_bill_id = ? AND recurrence_occurrence_key = ?`,
+        [Number(templateId), rawKey],
+      );
+    }
+  }
+}
+
 export async function updateBill(id, fields) {
   const existing = await getBillById(id);
 
@@ -3979,184 +4929,7 @@ export async function updateBill(id, fields) {
   });
 
   // =========================================================
-  // 2. Determine NEW recurrence effective date
-  // =========================================================
-
-  let recurrenceEffectiveDate = existing.recurrence_effective_date || null;
-
-  if (isRecurringTemplate && recurrenceChanged) {
-    /*
-     * If the due date itself changed, the new recurrence
-     * starts from the NEW due date.
-     *
-     * Otherwise, when only the recurrence rule changes,
-     * we continue AFTER the latest existing bill.
-     *
-     * Example:
-     *
-     * Existing yearly:
-     * 2020-01-01
-     * 2021-01-01
-     * ...
-     * 2025-01-01
-     *
-     * Change yearly -> monthly
-     * due date remains 2020-01-01
-     *
-     * New monthly recurrence starts after 2025-01-01.
-     */
-
-    if (dueDateChanged) {
-      recurrenceEffectiveDate = fields.due_date
-        ? String(fields.due_date).slice(0, 10)
-        : todayStr();
-    } else {
-      // -------------------------------------------------------
-      // Recurrence rule changed but due date stayed the same.
-      //
-      // Keep ALL existing child bills because they may contain
-      // linked transactions.
-      //
-      // Find the latest existing bill and start the NEW
-      // recurrence immediately after that bill.
-      // -------------------------------------------------------
-
-      const existingChildrenResult = await executeSql(
-        `SELECT * FROM bills WHERE parent_bill_id = ?`,
-        [Number(existing.id)],
-      );
-
-      const existingChildren = rowsToArray(existingChildrenResult).filter(
-        (row) => !row.deleted_at,
-      );
-
-      let latestExistingDate = null;
-
-      for (const child of existingChildren) {
-        if (!child.due_date) continue;
-
-        const childDate = String(child.due_date).slice(0, 10);
-
-        if (!latestExistingDate || childDate > latestExistingDate) {
-          latestExistingDate = childDate;
-        }
-      }
-
-      // Also consider the parent/template date.
-      const templateDate = existing.due_date
-        ? String(existing.due_date).slice(0, 10)
-        : null;
-
-      if (
-        templateDate &&
-        (!latestExistingDate || templateDate > latestExistingDate)
-      ) {
-        latestExistingDate = templateDate;
-      }
-
-      // -------------------------------------------------------
-      // IMPORTANT:
-      // We need the NEW recurrence start date to be the next
-      // occurrence after the latest existing bill.
-      //
-      // Use generateOccurrenceDates() with the NEW rule and
-      // find the first generated date AFTER latestExistingDate.
-      //
-      // This avoids directly calling addRecurrence().
-      // -------------------------------------------------------
-
-      if (
-        latestExistingDate &&
-        (fields.recurrence_type ||
-          fields.recurrence_interval !== undefined ||
-          fields.recurrence_end_date !== undefined)
-      ) {
-        const newRecurrenceType =
-          fields.recurrence_type !== undefined
-            ? fields.recurrence_type
-            : existing.recurrence_type;
-
-        const newInterval =
-          fields.recurrence_interval !== undefined
-            ? Number(fields.recurrence_interval || 1)
-            : Number(existing.recurrence_interval || 1);
-
-        // IMPORTANT:
-        // Always use the ORIGINAL due date as the recurrence anchor.
-        //
-        // Example:
-        // Original due date = 2020-01-01
-        // Existing monthly bills through = 2021-12-01
-        // New recurrence = yearly
-        //
-        // Probe:
-        // 2020-01-01
-        // 2021-01-01
-        // 2022-01-01  <-- first date after latest existing bill
-        //
-        // This prevents 2022-01-01 from being missed.
-
-        const originalDueDate = existing.due_date
-          ? String(existing.due_date).slice(0, 10)
-          : latestExistingDate;
-
-        const recurrenceProbeBill = {
-          ...existing,
-
-          is_recurring: 1,
-
-          due_date: originalDueDate,
-
-          recurrence_type: newRecurrenceType,
-
-          recurrence_interval: newInterval,
-
-          // Ignore the old end date while probing.
-          recurrence_end_date: null,
-        };
-
-        const probeDates = generateOccurrenceDates(
-          recurrenceProbeBill,
-          todayStr(),
-        );
-
-        const nextDate = probeDates.find(
-          (date) => String(date).slice(0, 10) > latestExistingDate,
-        );
-
-        recurrenceEffectiveDate = nextDate || latestExistingDate;
-
-        console.log(
-          "[updateBill] CONTINUING NEW RECURRENCE FROM ORIGINAL DUE-DATE ANCHOR:",
-          {
-            originalDueDate,
-            latestExistingDate,
-            newRecurrenceType,
-            newInterval,
-            recurrenceEffectiveDate,
-          },
-        );
-      } else {
-        recurrenceEffectiveDate = existing.due_date
-          ? String(existing.due_date).slice(0, 10)
-          : todayStr();
-      }
-    }
-
-    // ---------------------------------------------------------
-    // Old deletion exclusions belong to the old recurrence rule.
-    // They must not block the new recurrence.
-    // ---------------------------------------------------------
-
-    await executeSql(
-      `DELETE FROM bill_deleted_occurrences
-       WHERE parent_bill_id = ?`,
-      [Number(existing.id)],
-    );
-  }
-
-  // =========================================================
-  // 3. Merge updated values
+  // 2. Merge updated values
   // =========================================================
 
   const merged = {
@@ -4235,6 +5008,176 @@ export async function updateBill(id, fields) {
         ? fields.linked_transaction_id
         : existing.linked_transaction_id,
   };
+
+  // =========================================================
+  // 3. Determine NEW recurrence effective date & preserve history
+  // =========================================================
+
+  let recurrenceEffectiveDate = existing.recurrence_effective_date || null;
+
+  if (isRecurringTemplate && recurrenceChanged) {
+    const oldDueDate = existing.due_date ? String(existing.due_date).slice(0, 10) : null;
+    const newDueDate = merged.due_date ? String(merged.due_date).slice(0, 10) : null;
+    const oldCycleKey = oldDueDate
+      ? getRecurrenceOccurrenceKey(existing.recurrence_type, oldDueDate, existing.recurrence_interval)
+      : null;
+    const newCycleKey = newDueDate
+      ? getRecurrenceOccurrenceKey(merged.recurrence_type, newDueDate, merged.recurrence_interval)
+      : null;
+
+    const existingChildrenResult = await executeSql(
+      `SELECT * FROM bills WHERE parent_bill_id = ?`,
+      [Number(existing.id)],
+    );
+    let existingChildren = rowsToArray(existingChildrenResult).filter(
+      (row) => !row.deleted_at,
+    );
+
+    const allRelevantIds = [Number(existing.id), ...existingChildren.map((c) => Number(c.id))];
+    const allLinks = await fetchLinksForBillIds(allRelevantIds);
+    const linksByBill = new Map();
+    for (const link of allLinks) {
+      const bid = Number(link.bill_id);
+      if (!linksByBill.has(bid)) linksByBill.set(bid, []);
+      linksByBill.get(bid).push(link);
+    }
+
+    if (merged.recurrence_end_date) {
+      existingChildren = await pruneChildrenPastEndDate({
+        existingChildren,
+        linksByBill,
+        endDate: merged.recurrence_end_date,
+      });
+    }
+
+    const callerSpecifiedPaymentFields =
+      fields.status !== undefined ||
+      fields.is_paid !== undefined ||
+      fields.paid_at !== undefined ||
+      fields.linked_transaction_id !== undefined;
+
+    let templatePreservedToChild = false;
+    if (
+      dueDateChanged &&
+      oldDueDate &&
+      oldCycleKey &&
+      newCycleKey &&
+      String(oldCycleKey) !== String(newCycleKey) &&
+      !callerSpecifiedPaymentFields
+    ) {
+      templatePreservedToChild = await preserveTemplateOccurrenceOnCycleChange({
+        existing,
+        existingChildren,
+        linksByBill,
+        oldDueDate,
+        oldCycleKey,
+      });
+      if (templatePreservedToChild) {
+        merged.status = BILL_STATUS.PENDING;
+        merged.is_paid = 0;
+        merged.paid_at = null;
+        merged.linked_transaction_id = null;
+      }
+    }
+
+    if (
+      dueDateChanged &&
+      existingChildren.length > 0 &&
+      newDueDate &&
+      Number(merged.is_recurring) === 1 &&
+      merged.recurrence_type
+    ) {
+      await alignCurrentAndFutureUnpaidChildren({
+        existing,
+        existingChildren,
+        linksByBill,
+        newDueDate,
+        newRecurrenceType: merged.recurrence_type,
+        newEndDate: merged.recurrence_end_date,
+      });
+    }
+
+    const isBackdatingStart =
+      dueDateChanged &&
+      newDueDate &&
+      oldDueDate &&
+      newDueDate.slice(0, 7) < oldDueDate.slice(0, 7);
+
+    if (existingChildren.length > 0 && !isBackdatingStart && Number(merged.is_recurring) === 1 && merged.recurrence_type) {
+      let latestExistingDate = null;
+      const occupiedKeys = new Set();
+
+      for (const child of existingChildren) {
+        if (child.due_date) {
+          const childDate = String(child.due_date).slice(0, 10);
+          if (!latestExistingDate || childDate > latestExistingDate) {
+            latestExistingDate = childDate;
+          }
+        }
+        const cNormKey =
+          normalizeOccurrenceKey(child.recurrence_occurrence_key, existing.recurrence_type) ||
+          (child.due_date
+            ? getRecurrenceOccurrenceKey(existing.recurrence_type, child.due_date, existing.recurrence_interval)
+            : null);
+        if (cNormKey) occupiedKeys.add(String(cNormKey));
+      }
+
+      if (oldDueDate && (!dueDateChanged || templatePreservedToChild || String(oldCycleKey) === String(newCycleKey))) {
+        if (!latestExistingDate || oldDueDate > latestExistingDate) {
+          latestExistingDate = oldDueDate;
+        }
+        if (oldCycleKey) occupiedKeys.add(String(oldCycleKey));
+      }
+
+      const anchorDate = newDueDate || oldDueDate || latestExistingDate;
+      const probeLimitDate = new Date();
+      probeLimitDate.setFullYear(probeLimitDate.getFullYear() + 2);
+      const probeEnd = formatDate(probeLimitDate);
+
+      const recurrenceProbeBill = {
+        ...existing,
+        is_recurring: 1,
+        due_date: anchorDate,
+        recurrence_type: merged.recurrence_type,
+        recurrence_interval: Number(merged.recurrence_interval || 1),
+        recurrence_end_date: null,
+      };
+
+      const probeDates = generateOccurrenceDates(recurrenceProbeBill, probeEnd);
+      const nextDate = probeDates.find((date) => {
+        const dStr = String(date).slice(0, 10);
+        if (latestExistingDate && dStr <= latestExistingDate) return false;
+        const k = getRecurrenceOccurrenceKey(
+          merged.recurrence_type,
+          dStr,
+          merged.recurrence_interval,
+        );
+        return !k || !occupiedKeys.has(String(k));
+      });
+
+      recurrenceEffectiveDate = nextDate || latestExistingDate || anchorDate;
+
+      console.log(
+        "[updateBill] CONTINUING RECURRENCE AFTER EXISTING HISTORY:",
+        {
+          anchorDate,
+          latestExistingDate,
+          newRecurrenceType: merged.recurrence_type,
+          recurrenceEffectiveDate,
+        },
+      );
+    } else if (dueDateChanged) {
+      recurrenceEffectiveDate = newDueDate || todayStr();
+    } else {
+      recurrenceEffectiveDate = oldDueDate || todayStr();
+    }
+
+    await clearFutureDeletedOccurrences(
+      existing.id,
+      recurrenceEffectiveDate,
+      existing.recurrence_type,
+    );
+  }
 
   // =========================================================
   // 4. Update parent/template
@@ -4840,5 +5783,6 @@ export default {
   runBillMaintenance,
   syncBillStatuses,
   healDuplicateBills,
+  normalizeOccurrenceKey,
   createBillLinkedTransactionsTable,
 };

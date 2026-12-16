@@ -1,19 +1,18 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, memo } from 'react';
 import {
   View,
   Text,
   Modal,
   TextInput,
   TouchableOpacity,
+  Pressable,
   FlatList,
   StyleSheet,
-  TouchableWithoutFeedback,
   KeyboardAvoidingView,
   Platform,
 } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { useTheme } from '../context/ThemeContext';
-import { Colors } from './Theme';
 import {
   formatLedgerAmount,
   selectAllCandidates,
@@ -22,6 +21,65 @@ import {
   filterSelectedCandidates,
   filterCandidatesBySearch,
 } from '../utils/smartNotepadUtils';
+
+const ImportCandidateRow = memo(function ImportCandidateRow({
+  item,
+  isChecked,
+  palette,
+  onToggle,
+}) {
+  const isIncome = item.type === 'income';
+  const handlePress = useCallback(() => {
+    onToggle(item.id);
+  }, [onToggle, item.id]);
+
+  return (
+    <TouchableOpacity
+      activeOpacity={0.75}
+      delayPressIn={50}
+      onPress={handlePress}
+      style={[
+        styles.candidateRow,
+        {
+          backgroundColor: isChecked ? palette.checkedBg : palette.uncheckedBg,
+          borderColor: isChecked ? palette.checkedBorder : palette.uncheckedBorder,
+        },
+      ]}
+    >
+      <View style={styles.checkIconWrap}>
+        <MaterialCommunityIcons
+          name={isChecked ? 'checkbox-marked-circle' : 'checkbox-blank-circle-outline'}
+          size={22}
+          color={isChecked ? palette.primaryColor : palette.uncheckedIconColor}
+        />
+      </View>
+
+      {/* Title: wraps entirely without truncation */}
+      <View style={styles.itemInfoWrap}>
+        <Text style={[styles.candidateTitle, { color: palette.titleColor }]}>
+          {item.title}
+        </Text>
+      </View>
+
+      {/* Amount pill */}
+      <View
+        style={[
+          styles.amountPill,
+          isIncome ? styles.amountPillIncome : styles.amountPillExpense,
+        ]}
+      >
+        <Text
+          style={[
+            styles.amountText,
+            isIncome ? styles.amountTextIncome : styles.amountTextExpense,
+          ]}
+        >
+          {isIncome ? '+' : '-'} {item.formattedAmount}
+        </Text>
+      </View>
+    </TouchableOpacity>
+  );
+});
 
 export default function SmartNotepadImportSelectModal({
   visible,
@@ -42,33 +100,67 @@ export default function SmartNotepadImportSelectModal({
     }
   }, [visible, candidates]);
 
+  const displayCandidates = useMemo(() => {
+    return (candidates || []).map((c) => ({
+      ...c,
+      formattedAmount: formatLedgerAmount(c.amount),
+    }));
+  }, [candidates]);
+
   const filteredCandidates = useMemo(() => {
-    return filterCandidatesBySearch(candidates, searchQuery);
-  }, [candidates, searchQuery]);
+    return filterCandidatesBySearch(displayCandidates, searchQuery);
+  }, [displayCandidates, searchQuery]);
 
   const allSelected = useMemo(() => {
     if (!candidates.length) return false;
     return candidates.every((c) => selectedIds.has(String(c.id)));
   }, [candidates, selectedIds]);
 
-  const handleToggleSelectAll = () => {
+  const handleToggleSelectAll = useCallback(() => {
     if (allSelected) {
       setSelectedIds(deselectAllCandidates());
     } else {
       setSelectedIds(selectAllCandidates(candidates));
     }
-  };
+  }, [allSelected, candidates]);
 
-  const handleToggleItem = (id) => {
+  const handleToggleItem = useCallback((id) => {
     setSelectedIds((prev) => toggleCandidateSelection(prev, id));
-  };
+  }, []);
 
-  const handleConfirm = () => {
+  const handleConfirm = useCallback(() => {
     const selectedItems = filterSelectedCandidates(candidates, selectedIds);
     if (selectedItems.length > 0 && onConfirmImport) {
       onConfirmImport(selectedItems);
     }
-  };
+  }, [candidates, selectedIds, onConfirmImport]);
+
+  const rowPalette = useMemo(() => {
+    const primaryColor = theme.primary || '#0D9488';
+    return {
+      primaryColor,
+      checkedBg: isDarkMode ? '#0F172A80' : '#F8FAFC',
+      uncheckedBg: isDarkMode ? '#1E293B' : '#FFFFFF',
+      checkedBorder: `${primaryColor}50`,
+      uncheckedBorder: isDarkMode ? '#33415550' : '#E2E8F0',
+      uncheckedIconColor: isDarkMode ? '#64748B' : '#94A3B8',
+      titleColor: isDarkMode ? '#F8FAFC' : '#0F172A',
+    };
+  }, [isDarkMode, theme.primary]);
+
+  const keyExtractor = useCallback((item) => String(item.id), []);
+
+  const renderCandidateItem = useCallback(
+    ({ item }) => (
+      <ImportCandidateRow
+        item={item}
+        isChecked={selectedIds.has(String(item.id))}
+        palette={rowPalette}
+        onToggle={handleToggleItem}
+      />
+    ),
+    [selectedIds, rowPalette, handleToggleItem]
+  );
 
   const selectedCount = selectedIds.size;
 
@@ -76,22 +168,22 @@ export default function SmartNotepadImportSelectModal({
     <Modal
       visible={visible}
       transparent
+      statusBarTranslucent
       animationType="fade"
       onRequestClose={onClose}
     >
-      <TouchableWithoutFeedback onPress={onClose}>
-        <View style={styles.backdrop}>
-          <TouchableWithoutFeedback>
-            <KeyboardAvoidingView
-              behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-              style={[
-                styles.modalCard,
-                {
-                  backgroundColor: isDarkMode ? '#1E293B' : '#FFFFFF',
-                  borderColor: isDarkMode ? '#334155' : '#E2E8F0',
-                },
-              ]}
-            >
+      <View style={styles.backdrop}>
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={[
+            styles.modalCard,
+            {
+              backgroundColor: isDarkMode ? '#1E293B' : '#FFFFFF',
+              borderColor: isDarkMode ? '#334155' : '#E2E8F0',
+            },
+          ]}
+        >
               {/* Header */}
               <View
                 style={[
@@ -233,76 +325,19 @@ export default function SmartNotepadImportSelectModal({
               {/* Candidate Items List */}
               <FlatList
                 data={filteredCandidates}
-                keyExtractor={(item) => String(item.id)}
+                keyExtractor={keyExtractor}
+                extraData={selectedIds}
+                renderItem={renderCandidateItem}
                 style={styles.list}
                 contentContainerStyle={styles.listContent}
-                renderItem={({ item }) => {
-                  const isChecked = selectedIds.has(String(item.id));
-                  const isIncome = item.type === 'income';
-
-                  return (
-                    <TouchableOpacity
-                      activeOpacity={0.7}
-                      onPress={() => handleToggleItem(item.id)}
-                      style={[
-                        styles.candidateRow,
-                        {
-                          backgroundColor: isChecked
-                            ? (isDarkMode ? '#0F172A80' : '#F8FAFC')
-                            : 'transparent',
-                          borderColor: isChecked
-                            ? (theme.primary ? `${theme.primary}50` : '#0D948850')
-                            : (isDarkMode ? '#33415550' : '#E2E8F0'),
-                        },
-                      ]}
-                    >
-                      <View style={styles.checkIconWrap}>
-                        <MaterialCommunityIcons
-                          name={isChecked ? 'checkbox-marked-circle' : 'checkbox-blank-circle-outline'}
-                          size={22}
-                          color={
-                            isChecked
-                              ? (theme.primary || '#0D9488')
-                              : (isDarkMode ? '#64748B' : '#94A3B8')
-                          }
-                        />
-                      </View>
-
-                      {/* Title: wraps entirely without truncation */}
-                      <View style={styles.itemInfoWrap}>
-                        <Text
-                          style={[
-                            styles.candidateTitle,
-                            { color: isDarkMode ? '#F8FAFC' : '#0F172A' },
-                          ]}
-                        >
-                          {item.title}
-                        </Text>
-                      </View>
-
-                      {/* Amount pill */}
-                      <View
-                        style={[
-                          styles.amountPill,
-                          {
-                            backgroundColor: isIncome
-                              ? 'rgba(16, 185, 129, 0.12)'
-                              : 'rgba(239, 68, 68, 0.12)',
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.amountText,
-                            { color: isIncome ? '#10B981' : '#EF4444' },
-                          ]}
-                        >
-                          {isIncome ? '+' : '-'} {formatLedgerAmount(item.amount)}
-                        </Text>
-                      </View>
-                    </TouchableOpacity>
-                  );
-                }}
+                keyboardShouldPersistTaps="handled"
+                keyboardDismissMode="on-drag"
+                nestedScrollEnabled
+                initialNumToRender={12}
+                maxToRenderPerBatch={8}
+                updateCellsBatchingPeriod={24}
+                windowSize={7}
+                removeClippedSubviews={Platform.OS === 'android'}
                 ListEmptyComponent={
                   <View style={styles.emptyContainer}>
                     <MaterialCommunityIcons
@@ -372,10 +407,8 @@ export default function SmartNotepadImportSelectModal({
                   </Text>
                 </TouchableOpacity>
               </View>
-            </KeyboardAvoidingView>
-          </TouchableWithoutFeedback>
-        </View>
-      </TouchableWithoutFeedback>
+        </KeyboardAvoidingView>
+      </View>
     </Modal>
   );
 }
@@ -392,6 +425,7 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 580,
     maxHeight: '85%',
+    flexShrink: 1,
     borderRadius: 20,
     borderWidth: 1,
     overflow: 'hidden',
@@ -491,13 +525,14 @@ const styles = StyleSheet.create({
     letterSpacing: 0.5,
   },
   list: {
-    flexGrow: 1,
+    flexGrow: 0,
+    flexShrink: 1,
     maxHeight: 380,
   },
   listContent: {
     paddingHorizontal: 16,
-    paddingBottom: 16,
-    gap: 8,
+    paddingTop: 2,
+    paddingBottom: 8,
   },
   candidateRow: {
     flexDirection: 'row',
@@ -506,6 +541,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     borderRadius: 12,
     borderWidth: 1,
+    marginBottom: 8,
   },
   checkIconWrap: {
     marginRight: 12,
@@ -525,9 +561,21 @@ const styles = StyleSheet.create({
     borderRadius: 12,
     alignItems: 'flex-end',
   },
+  amountPillIncome: {
+    backgroundColor: 'rgba(16, 185, 129, 0.12)',
+  },
+  amountPillExpense: {
+    backgroundColor: 'rgba(239, 68, 68, 0.12)',
+  },
   amountText: {
     fontSize: 13,
     fontWeight: '700',
+  },
+  amountTextIncome: {
+    color: '#10B981',
+  },
+  amountTextExpense: {
+    color: '#EF4444',
   },
   emptyContainer: {
     alignItems: 'center',

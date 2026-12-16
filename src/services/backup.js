@@ -8,7 +8,7 @@ import { getCategories } from './categories';
 import { getSources } from './sources';
 import { getTransactions } from './transactions';
 import { getBudgets } from './budgets';
-import { getBills } from './bills';
+import { getBills, normalizeOccurrenceKey } from './bills';
 import { getLoans } from './loans';
 import { getNotifications, updateNotification, getNotificationByType } from '../database/notifications';
 import { rescheduleAll, syncBillNotifications } from './notificationService';
@@ -494,6 +494,23 @@ function makeBillDedupKey(name, dueDate, parentBillId) {
   return `${name || ''}|${dueDate || ''}|${parentBillId ?? ''}`;
 }
 
+function normalizeBillOccurrenceKey(key, recurrenceType = null) {
+  if (!key) return null;
+  if (typeof normalizeOccurrenceKey === 'function') {
+    return normalizeOccurrenceKey(key, recurrenceType);
+  }
+  return String(key).trim() || null;
+}
+
+function scoreBillCandidate(bill) {
+  return (
+    (!bill?.deleted_at ? 16 : 0) +
+    (bill?.is_paid ? 4 : 0) +
+    (bill?.linked_transaction_id ? 2 : 0) +
+    (bill?.status === 'SKIPPED' ? 1 : 0)
+  );
+}
+
 async function runStatementChunks(items, prepareStatement, onChunkProgress, chunkSize = getBatchSize()) {
   if (!Array.isArray(items) || items.length === 0) return;
 
@@ -535,28 +552,102 @@ async function runStatementChunks(items, prepareStatement, onChunkProgress, chun
 }
 
 function deduplicateBills(rawBills, rawBillLinkedTxs) {
-  const bestBySlot = new Map();
-
+  const rawBillById = new Map();
   for (const bill of rawBills) {
-    const key = makeBillDedupKey(bill.name, bill.due_date, bill.parent_bill_id);
-    const current = bestBySlot.get(key);
-    if (!current) {
-      bestBySlot.set(key, bill);
-      continue;
-    }
-    const score = (b) => (b.is_paid ? 2 : 0) + (b.linked_transaction_id ? 1 : 0);
-    if (score(bill) > score(current) || (score(bill) === score(current) && bill.id > current.id)) {
-      bestBySlot.set(key, bill);
+    if (bill && bill.id != null) {
+      rawBillById.set(bill.id, bill);
     }
   }
 
-  const winnerSet = new Set(Array.from(bestBySlot.values()).map((b) => b.id));
+  const pickBetterBill = (candidate, current) => {
+    const candidateScore = scoreBillCandidate(candidate);
+    const currentScore = scoreBillCandidate(current);
+    return (
+      candidateScore > currentScore ||
+      (candidateScore === currentScore && Number(candidate.id || 0) > Number(current.id || 0))
+    );
+  };
+
+  // Pass 1: collapse exact name + due_date + parent_bill_id duplicates (preferring active & paid rows).
+  const bestByExactSlot = new Map();
+  for (const bill of rawBills) {
+    const key = makeBillDedupKey(bill.name, bill.due_date, bill.parent_bill_id);
+    const current = bestByExactSlot.get(key);
+    if (!current || pickBetterBill(bill, current)) {
+      bestByExactSlot.set(key, bill);
+    }
+  }
+
+  const pass1WinnerSet = new Set(Array.from(bestByExactSlot.values()).map((b) => b.id));
+  const pass1LoserToWinner = {};
+  for (const bill of rawBills) {
+    if (pass1WinnerSet.has(bill.id)) continue;
+    const key = makeBillDedupKey(bill.name, bill.due_date, bill.parent_bill_id);
+    const winner = bestByExactSlot.get(key);
+    if (winner) pass1LoserToWinner[bill.id] = winner.id;
+  }
+
+  // Pass 2: collapse active recurring child duplicates sharing (parent_bill_id, normalized occurrence cycle),
+  // matching SQLite idx_bills_recurring_occurrence even when due_date days differ.
+  const pass1Survivors = Array.from(bestByExactSlot.values());
+  const survivorById = new Map(pass1Survivors.map((b) => [b.id, b]));
+  const bestByCycleSlot = new Map();
+  const nonCycleSurvivors = [];
+
+  for (const bill of pass1Survivors) {
+    const resolvedParentId = bill.parent_bill_id
+      ? (pass1LoserToWinner[bill.parent_bill_id] ?? bill.parent_bill_id)
+      : null;
+
+    if (!bill.deleted_at && resolvedParentId != null && bill.recurrence_occurrence_key) {
+      const parentBill = survivorById.get(resolvedParentId) || rawBillById.get(resolvedParentId);
+      const effectiveType = bill.recurrence_type || parentBill?.recurrence_type || null;
+      const normKey = normalizeBillOccurrenceKey(bill.recurrence_occurrence_key, effectiveType);
+      if (normKey) {
+        const cycleKey = `${resolvedParentId}|${normKey}`;
+        const current = bestByCycleSlot.get(cycleKey);
+        if (!current || pickBetterBill(bill, current)) {
+          bestByCycleSlot.set(cycleKey, bill);
+        }
+        continue;
+      }
+    }
+
+    nonCycleSurvivors.push(bill);
+  }
+
+  const dedupedBills = [...nonCycleSurvivors, ...Array.from(bestByCycleSlot.values())];
+  const finalWinnerSet = new Set(dedupedBills.map((b) => b.id));
+  const pass2LoserToWinner = {};
+
+  for (const bill of pass1Survivors) {
+    if (finalWinnerSet.has(bill.id)) continue;
+    const resolvedParentId = bill.parent_bill_id
+      ? (pass1LoserToWinner[bill.parent_bill_id] ?? bill.parent_bill_id)
+      : null;
+    if (!bill.deleted_at && resolvedParentId != null && bill.recurrence_occurrence_key) {
+      const parentBill = survivorById.get(resolvedParentId) || rawBillById.get(resolvedParentId);
+      const effectiveType = bill.recurrence_type || parentBill?.recurrence_type || null;
+      const normKey = normalizeBillOccurrenceKey(bill.recurrence_occurrence_key, effectiveType);
+      if (normKey) {
+        const winner = bestByCycleSlot.get(`${resolvedParentId}|${normKey}`);
+        if (winner) pass2LoserToWinner[bill.id] = winner.id;
+      }
+    }
+  }
+
   const discardedToWinner = {};
   for (const bill of rawBills) {
-    if (winnerSet.has(bill.id)) continue;
-    const key = makeBillDedupKey(bill.name, bill.due_date, bill.parent_bill_id);
-    const winner = bestBySlot.get(key);
-    if (winner) discardedToWinner[bill.id] = winner.id;
+    if (finalWinnerSet.has(bill.id)) continue;
+    let targetId = bill.id;
+    for (let depth = 0; depth < 8 && !finalWinnerSet.has(targetId); depth++) {
+      const nextId = pass1LoserToWinner[targetId] ?? pass2LoserToWinner[targetId];
+      if (nextId === undefined || nextId === targetId) break;
+      targetId = nextId;
+    }
+    if (targetId !== bill.id && finalWinnerSet.has(targetId)) {
+      discardedToWinner[bill.id] = targetId;
+    }
   }
 
   const seenPairs = new Set();
@@ -575,7 +666,7 @@ function deduplicateBills(rawBills, rawBillLinkedTxs) {
     });
 
   return {
-    dedupedBills: Array.from(bestBySlot.values()),
+    dedupedBills,
     dedupedBillLinkedTxs: fixedLinkedTxs,
     discardedToWinner,
   };
@@ -957,6 +1048,10 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
     const existingSrcs = new Map();
     const existingCards = new Map();
     const existingBills = new Map();
+    const existingDeletedBills = new Map();
+    const existingBillCycleSlots = new Map();
+    const existingBillRecurrenceById = new Map();
+    const existingBillMetaById = new Map();
     const existingLoansByBase = new Map();
     const existingTxs = new Map();
     const existingTxBillById = new Map();
@@ -988,8 +1083,31 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
       for (const card of await safeQueryRows('SELECT id, name, last4, bank FROM credit_cards')) {
         existingCards.set(`${card.name}|${card.last4 ?? ''}|${card.bank ?? ''}`, card.id);
       }
-      for (const b of await safeQueryRows('SELECT id, name, due_date, parent_bill_id FROM bills')) {
-        existingBills.set(makeBillDedupKey(b.name, b.due_date, b.parent_bill_id), b.id);
+      const existingBillRows = await safeQueryRows(
+        'SELECT id, name, due_date, parent_bill_id, recurrence_type, recurrence_occurrence_key, deleted_at, is_paid, status, paid_at, linked_transaction_id FROM bills'
+      );
+      for (const b of existingBillRows) {
+        if (b.recurrence_type) {
+          existingBillRecurrenceById.set(b.id, b.recurrence_type);
+        }
+      }
+      for (const b of existingBillRows) {
+        const billDedupKey = makeBillDedupKey(b.name, b.due_date, b.parent_bill_id);
+        if (b.deleted_at) {
+          if (!existingDeletedBills.has(billDedupKey)) {
+            existingDeletedBills.set(billDedupKey, b.id);
+          }
+          continue;
+        }
+        existingBills.set(billDedupKey, b.id);
+        existingBillMetaById.set(b.id, { ...b });
+        if (b.parent_bill_id && b.recurrence_occurrence_key) {
+          const parentType = existingBillRecurrenceById.get(b.parent_bill_id) || b.recurrence_type || null;
+          const normKey = normalizeBillOccurrenceKey(b.recurrence_occurrence_key, parentType);
+          if (normKey) {
+            existingBillCycleSlots.set(`${b.parent_bill_id}|${normKey}`, b.id);
+          }
+        }
       }
       for (const l of await safeQueryRows('SELECT id, loan_name, lender, loan_start_date, loan_direction, principal_amount, original_principal_amount, transaction_id FROM loans')) {
         const key = `${l.loan_name}|${l.lender}|${l.loan_start_date}`;
@@ -1020,7 +1138,11 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
         existingBillLinks.add(`${bl.bill_id}|${bl.transaction_id}`);
       }
       for (const occ of await safeQueryRows('SELECT parent_bill_id, recurrence_occurrence_key FROM bill_deleted_occurrences')) {
-        existingDeletedOccs.add(`${occ.parent_bill_id}|${occ.recurrence_occurrence_key}`);
+        const parentType = existingBillRecurrenceById.get(occ.parent_bill_id) || null;
+        const normKey =
+          normalizeBillOccurrenceKey(occ.recurrence_occurrence_key, parentType) ||
+          occ.recurrence_occurrence_key;
+        existingDeletedOccs.add(`${occ.parent_bill_id}|${normKey}`);
       }
       for (const sn of await safeQueryRows('SELECT title FROM smart_notepads')) {
         existingNotepads.add((sn.title || '').trim());
@@ -1164,6 +1286,38 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
     const rootBills = cleanBills.filter((b) => !b.parent_bill_id).sort((a, b) => (a.id || 0) - (b.id || 0));
     const childBills = cleanBills.filter((b) => !!b.parent_bill_id).sort((a, b) => (a.id || 0) - (b.id || 0));
 
+    const backupBillById = new Map();
+    for (const b of bills) {
+      if (b && b.id != null) backupBillById.set(b.id, b);
+    }
+    for (const b of cleanBills) {
+      if (b && b.id != null) backupBillById.set(b.id, b);
+    }
+    const pendingActiveCycleWinnerIds = new Map();
+    const pendingActiveCycleAliases = new Map();
+    const mergedBillPaymentPromotions = [];
+
+    const promoteMatchedBillPaymentIfNeeded = (matchedId, incomingBill) => {
+      const existingMeta = existingBillMetaById.get(matchedId);
+      const incomingPaid = Number(incomingBill.is_paid) === 1 || incomingBill.is_paid === true || incomingBill.status === 'paid';
+      if (!existingMeta || existingMeta.deleted_at || !incomingPaid) return;
+      const existingPaid = Number(existingMeta.is_paid) === 1 || existingMeta.is_paid === true || existingMeta.status === 'paid';
+      if (existingPaid) return;
+
+      const now = new Date().toISOString();
+      const promotedPaidAt = incomingBill.paid_at || existingMeta.paid_at || now;
+      const promotedStatus = 'paid';
+      existingMeta.is_paid = 1;
+      existingMeta.status = promotedStatus;
+      existingMeta.paid_at = promotedPaidAt;
+      mergedBillPaymentPromotions.push({
+        id: matchedId,
+        status: promotedStatus,
+        paidAt: promotedPaidAt,
+        updatedAt: now,
+      });
+    };
+
     const buildBillStatement = (bill) => {
       const resolvedParentBackupId = bill.parent_bill_id
         ? (discardedToWinner[bill.parent_bill_id] ?? bill.parent_bill_id)
@@ -1171,11 +1325,61 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
       const mappedParentId = resolvedParentBackupId
         ? (billMap[resolvedParentBackupId] || resolvedParentBackupId)
         : null;
+      const insertedParentId = resolvedParentBackupId
+        ? (billMap[resolvedParentBackupId] || null)
+        : null;
       const dedupKey = makeBillDedupKey(bill.name, bill.due_date, mappedParentId);
+      const parentBackupBill = resolvedParentBackupId ? backupBillById.get(resolvedParentBackupId) : null;
+      const effectiveRecurrenceType =
+        bill.recurrence_type ||
+        parentBackupBill?.recurrence_type ||
+        (insertedParentId ? existingBillRecurrenceById.get(insertedParentId) : null) ||
+        null;
+      const normalizedOccurrenceKey = bill.recurrence_occurrence_key
+        ? normalizeBillOccurrenceKey(bill.recurrence_occurrence_key, effectiveRecurrenceType)
+        : null;
+      const cycleSlotKey =
+        !bill.deleted_at && insertedParentId && normalizedOccurrenceKey
+          ? `${insertedParentId}|${normalizedOccurrenceKey}`
+          : null;
 
-      if (mode === 'merge' && existingBills.has(dedupKey)) {
-        billMap[bill.id] = existingBills.get(dedupKey);
+      if (mode === 'merge') {
+        if (bill.deleted_at) {
+          if (existingDeletedBills.has(dedupKey)) {
+            billMap[bill.id] = existingDeletedBills.get(dedupKey);
+            return null;
+          }
+        } else {
+          if (existingBills.has(dedupKey)) {
+            const matchedId = existingBills.get(dedupKey);
+            billMap[bill.id] = matchedId;
+            promoteMatchedBillPaymentIfNeeded(matchedId, bill);
+            return null;
+          }
+          if (cycleSlotKey && existingBillCycleSlots.has(cycleSlotKey)) {
+            const matchedId = existingBillCycleSlots.get(cycleSlotKey);
+            billMap[bill.id] = matchedId;
+            promoteMatchedBillPaymentIfNeeded(matchedId, bill);
+            return null;
+          }
+        }
+      }
+
+      if (cycleSlotKey && pendingActiveCycleWinnerIds.has(cycleSlotKey)) {
+        const winnerBackupId = pendingActiveCycleWinnerIds.get(cycleSlotKey);
+        const existingInsertId = billMap[winnerBackupId];
+        if (existingInsertId) {
+          billMap[bill.id] = existingInsertId;
+        } else {
+          const aliases = pendingActiveCycleAliases.get(cycleSlotKey) || [];
+          aliases.push(bill.id);
+          pendingActiveCycleAliases.set(cycleSlotKey, aliases);
+        }
         return null;
+      }
+
+      if (cycleSlotKey) {
+        pendingActiveCycleWinnerIds.set(cycleSlotKey, bill.id);
       }
 
       const now = new Date().toISOString();
@@ -1208,8 +1412,8 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
           null,
           bill.paid_at || null,
           bill.is_paid ? 1 : 0,
-          bill.parent_bill_id ? (billMap[resolvedParentBackupId] || null) : null,
-          bill.recurrence_occurrence_key || null,
+          insertedParentId,
+          normalizedOccurrenceKey || bill.recurrence_occurrence_key || null,
           bill.recurrence_effective_date || null,
           bill.created_at || now,
           bill.updated_at || now,
@@ -1217,7 +1421,24 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
         ],
         onSuccess: (res) => {
           billMap[bill.id] = res.insertId;
-          existingBills.set(dedupKey, res.insertId);
+          if (bill.deleted_at) {
+            existingDeletedBills.set(dedupKey, res.insertId);
+          } else {
+            existingBills.set(dedupKey, res.insertId);
+            if (cycleSlotKey) {
+              existingBillCycleSlots.set(cycleSlotKey, res.insertId);
+              const aliases = pendingActiveCycleAliases.get(cycleSlotKey);
+              if (aliases) {
+                for (const aliasId of aliases) {
+                  billMap[aliasId] = res.insertId;
+                }
+                pendingActiveCycleAliases.delete(cycleSlotKey);
+              }
+            }
+          }
+          if (bill.recurrence_type) {
+            existingBillRecurrenceById.set(res.insertId, bill.recurrence_type);
+          }
         },
       };
     };
@@ -1232,6 +1453,16 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
       buildBillStatement,
       (delta) => emitStepProgress(delta, 'Restoring bills...', 'masters', 2)
     );
+
+    if (mergedBillPaymentPromotions.length > 0) {
+      await runStatementChunks(
+        mergedBillPaymentPromotions,
+        (promo) => ({
+          sql: 'UPDATE bills SET is_paid = ?, status = ?, paid_at = ?, updated_at = ? WHERE id = ?',
+          params: [1, promo.status, promo.paidAt, promo.updatedAt, promo.id],
+        })
+      );
+    }
 
     // 4b. Reconnect credit_cards.payment_bill_id
     const ccBillUpdateStmts = [];
@@ -1402,9 +1633,18 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
         const newBillId = billMap[bill.id];
         const newTransactionId = resolveTxIdAcrossPasses(bill.linked_transaction_id);
         if (!newBillId || !newTransactionId) return null;
+        const existingMeta = existingBillMetaById.get(newBillId);
+        if (mode === 'merge' && existingMeta?.linked_transaction_id) {
+          return null;
+        }
         return {
           sql: 'UPDATE bills SET linked_transaction_id = ?, updated_at = ? WHERE id = ?',
           params: [newTransactionId, new Date().toISOString(), newBillId],
+          onSuccess: () => {
+            if (existingMeta) {
+              existingMeta.linked_transaction_id = newTransactionId;
+            }
+          },
         };
       },
       (delta) => emitStepProgress(delta, 'Linking bill payments...', 'bills_loans', 3)
@@ -1578,13 +1818,21 @@ export async function restoreBackup(backupData, modeOrOptions = 'replace', onPro
     await runStatementChunks(
       cleanDeletedOccurrences,
       (occ) => {
-        const newParentId = billMap[discardedToWinner[occ.parent_bill_id] ?? occ.parent_bill_id];
+        const resolvedParentBackupId = discardedToWinner[occ.parent_bill_id] ?? occ.parent_bill_id;
+        const newParentId = billMap[resolvedParentBackupId];
         if (!newParentId) return null;
-        const dedupKey = `${newParentId}|${occ.recurrence_occurrence_key}`;
+        const parentType =
+          backupBillById.get(resolvedParentBackupId)?.recurrence_type ||
+          existingBillRecurrenceById.get(newParentId) ||
+          null;
+        const normalizedKey =
+          normalizeBillOccurrenceKey(occ.recurrence_occurrence_key, parentType) ||
+          occ.recurrence_occurrence_key;
+        const dedupKey = `${newParentId}|${normalizedKey}`;
         if (mode === 'merge' && existingDeletedOccs.has(dedupKey)) return null;
         return {
           sql: 'INSERT OR IGNORE INTO bill_deleted_occurrences (parent_bill_id, recurrence_occurrence_key, deleted_at) VALUES (?,?,?)',
-          params: [newParentId, occ.recurrence_occurrence_key, occ.deleted_at],
+          params: [newParentId, normalizedKey, occ.deleted_at],
           onSuccess: () => existingDeletedOccs.add(dedupKey),
         };
       }
