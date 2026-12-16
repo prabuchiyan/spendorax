@@ -688,6 +688,7 @@ export async function getCreditCardStatementById(statementId) {
     card_name: card.name,
     card_color: card.color,
     card_currency: card.currency,
+    minimum_due_percent: Number(card.minimum_due_percent || 0),
     source_id: card.source_id,
     bill_status: billStatus,
     bill_is_paid: billIsPaid,
@@ -974,23 +975,36 @@ export async function updateCreditCardStatement(statementId, fields) {
     throw new Error("Credit card statement not found");
   }
 
+  const round2 = (v) => {
+    const n = Number(v || 0);
+    if (!Number.isFinite(n) || n === 0) return 0;
+    const r = Math.round((n + Math.sign(n) * Number.EPSILON) * 100) / 100;
+    return r === 0 ? 0 : r;
+  };
+
   const newOpeningBalance = fields.opening_balance != null ? Number(fields.opening_balance) : Number(statement.opening_balance || 0);
   const newFees = fields.fees != null ? Number(fields.fees) : Number(statement.fees || 0);
   const newInterest = fields.interest != null ? Number(fields.interest) : Number(statement.interest || 0);
   const newRefunds = fields.refunds != null ? Number(fields.refunds) : Number(statement.refunds || 0);
-  const newStatementDate = fields.statement_date != null ? String(fields.statement_date).slice(0, 10) : statement.statement_date;
-  const newDueDate = fields.due_date != null ? String(fields.due_date).slice(0, 10) : statement.due_date;
+  const newStatementDate =
+    fields.statement_date != null && String(fields.statement_date).trim() !== ""
+      ? String(fields.statement_date).slice(0, 10)
+      : statement.statement_date;
+  const newDueDate =
+    fields.due_date != null && String(fields.due_date).trim() !== ""
+      ? String(fields.due_date).slice(0, 10)
+      : statement.due_date;
 
   // Calculate new closing balance: Total Amount Due generated for cycle
   const purchases = Number(statement.purchases || 0);
-  const closingBalance = Math.max(0, newOpeningBalance + purchases + newFees + newInterest - newRefunds);
+  const closingBalance = round2(Math.max(0, newOpeningBalance + purchases + newFees + newInterest - newRefunds));
 
   // Need to get card for minimum_due
   let minimumDue = statement.minimum_due;
   const cardRes = await executeSql(`SELECT minimum_due_percent FROM credit_cards WHERE id = ?`, [statement.card_id]);
   if (cardRes.rows.length > 0) {
     const card = cardRes.rows.item(0);
-    minimumDue = closingBalance > 0 ? closingBalance * (Number(card.minimum_due_percent || 0) / 100) : 0;
+    minimumDue = closingBalance > 0 ? round2(closingBalance * (Number(card.minimum_due_percent || 0) / 100)) : 0;
   }
 
   const currentPayments = Number(statement.payments || 0);
@@ -1008,9 +1022,9 @@ export async function updateCreditCardStatement(statementId, fields) {
     [newOpeningBalance, newFees, newInterest, newRefunds, closingBalance, minimumDue, newStatus, newStatementDate, newDueDate, statementId]
   );
 
-  // Also update the linked bill amount and sync payment status
+  // Also update the linked bill amount, due_date, notes, and sync payment status
   if (statement.bill_id) {
-    const billRes = await executeSql(`SELECT status, is_paid, deleted_at, notes FROM bills WHERE id = ?`, [statement.bill_id]);
+    const billRes = await executeSql(`SELECT status, is_paid, deleted_at, notes, due_date FROM bills WHERE id = ?`, [statement.bill_id]);
     if (billRes.rows.length > 0) {
       const bill = billRes.rows.item(0);
       if (!bill.deleted_at) {
@@ -1022,9 +1036,13 @@ export async function updateCreditCardStatement(statementId, fields) {
             updatedNotes = updatedNotes.replace(`Statement ${oldDateStr}`, `Statement ${newDateStr}`);
           }
         }
+        const targetBillDueDate =
+          fields.due_date != null && String(fields.due_date).trim() !== ""
+            ? newDueDate
+            : (bill.due_date ?? newDueDate ?? null);
         await executeSql(
-          `UPDATE bills SET amount = ?, notes = ? WHERE id = ?`,
-          [closingBalance, updatedNotes, statement.bill_id]
+          `UPDATE bills SET amount = ?, notes = ?, due_date = ?, updated_at = ? WHERE id = ?`,
+          [closingBalance, updatedNotes, targetBillDueDate, new Date().toISOString(), statement.bill_id]
         );
       }
       await syncBillPaymentStatus(statement.bill_id);
