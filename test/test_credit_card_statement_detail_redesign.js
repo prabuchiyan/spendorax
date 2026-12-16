@@ -57,10 +57,12 @@ assert(
 );
 assert(
   content.includes('summaryTile') &&
+    content.includes('summaryGridRow') &&
+    !content.includes('48.5%') &&
     content.includes('progressTrack') &&
     content.includes('txDateBadge') &&
     content.includes('txBadge'),
-  'Account Summary and Transaction rows must use rich tinted metric tiles, progress track, and date/CR-DR badges'
+  'Account Summary must use explicit two-box summaryGridRow pairs (not fragile 48.5% flexWrap), tinted metric tiles, progress track, and date/CR-DR badges'
 );
 assert(
   content.includes('bottomBar') && content.includes('useBalanceVisibility'),

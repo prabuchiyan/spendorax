@@ -46,7 +46,6 @@ export default function CreditCardStatementDetailScreen({ route, navigation }) {
   const [loading, setLoading] = useState(true);
 
   const isWide = windowWidth >= 680;
-  const isCompact = windowWidth < 360;
 
   const palette = useMemo(() => {
     const primary = theme?.primary || "#4B7CF3";
@@ -475,39 +474,50 @@ export default function CreditCardStatementDetailScreen({ route, navigation }) {
         </View>
 
         <View style={styles.summaryGrid}>
-          {summaryMetrics.map((metric) => (
-            <View
-              key={metric.key}
-              style={[
-                styles.summaryTile,
-                {
-                  width: isCompact ? "100%" : "48.5%",
-                  backgroundColor: palette.surfaceSubtle,
-                  borderColor: palette.cardBorder,
-                },
-              ]}
-            >
-              <View style={styles.summaryTileTop}>
-                <View style={[styles.summaryTileIcon, { backgroundColor: metric.iconBg }]}>
-                  <MaterialCommunityIcons name={metric.icon} size={14} color={metric.iconColor} />
-                </View>
-                <Text numberOfLines={1} style={[styles.summaryLabel, { color: palette.textSecondary }]}>
-                  {metric.label}
-                </Text>
-              </View>
-
-              <Text numberOfLines={1} style={[styles.summaryValue, { color: metric.valueColor }]}>
-                {metric.value}
-              </Text>
-
-              {!!metric.caption && (
-                <Text
-                  numberOfLines={2}
-                  style={[styles.breakdownText, { color: metric.captionColor }]}
+          {[summaryMetrics.slice(0, 2), summaryMetrics.slice(2, 4)].map((rowPair, rowIdx) => (
+            <View key={`summary-row-${rowIdx}`} style={styles.summaryGridRow}>
+              {rowPair.map((metric) => (
+                <View
+                  key={metric.key}
+                  style={[
+                    styles.summaryTile,
+                    {
+                      backgroundColor: palette.surfaceSubtle,
+                      borderColor: palette.cardBorder,
+                    },
+                  ]}
                 >
-                  {metric.caption}
-                </Text>
-              )}
+                  <View style={styles.summaryTileTop}>
+                    <View style={[styles.summaryTileIcon, { backgroundColor: metric.iconBg }]}>
+                      <MaterialCommunityIcons name={metric.icon} size={13} color={metric.iconColor} />
+                    </View>
+                    <Text
+                      numberOfLines={2}
+                      style={[styles.summaryLabel, { color: palette.textSecondary }]}
+                    >
+                      {metric.label}
+                    </Text>
+                  </View>
+
+                  <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
+                    minimumFontScale={0.8}
+                    style={[styles.summaryValue, { color: metric.valueColor }]}
+                  >
+                    {metric.value}
+                  </Text>
+
+                  {!!metric.caption && (
+                    <Text
+                      numberOfLines={2}
+                      style={[styles.breakdownText, { color: metric.captionColor }]}
+                    >
+                      {metric.caption}
+                    </Text>
+                  )}
+                </View>
+              ))}
             </View>
           ))}
         </View>
@@ -1049,33 +1059,39 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   summaryGrid: {
+    gap: 10,
+  },
+  summaryGridRow: {
     flexDirection: "row",
-    flexWrap: "wrap",
-    justifyContent: "space-between",
-    gap: 9,
+    alignItems: "stretch",
+    gap: 10,
   },
   summaryTile: {
+    flex: 1,
+    minWidth: 0,
     borderRadius: 14,
     borderWidth: 1,
-    padding: 11,
+    paddingHorizontal: 10,
+    paddingVertical: 11,
   },
   summaryTileTop: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 7,
-    marginBottom: 6,
+    gap: 6,
+    marginBottom: 7,
   },
   summaryTileIcon: {
-    width: 24,
-    height: 24,
-    borderRadius: 8,
+    width: 22,
+    height: 22,
+    borderRadius: 7,
     alignItems: "center",
     justifyContent: "center",
     flexShrink: 0,
   },
   summaryLabel: {
-    fontSize: 11,
+    fontSize: 10.5,
     fontWeight: "600",
+    lineHeight: 13.5,
     flex: 1,
     minWidth: 0,
   },
