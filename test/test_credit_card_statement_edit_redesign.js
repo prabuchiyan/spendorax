@@ -99,3 +99,78 @@ assert.strictEqual(previewClamped.closingBalance, 0);
 assert.strictEqual(previewClamped.minimumDue, 0);
 
 console.log('✓ All Statement Form Utilities tests passed!');
+
+// 2. Verify CreditCardStatementEditScreen compiles cleanly and meets redesign contracts
+const screenPath = path.resolve(__dirname, '../src/screens/CreditCardStatementEditScreen.js');
+assert(fs.existsSync(screenPath), 'src/screens/CreditCardStatementEditScreen.js must exist');
+const screenCode = fs.readFileSync(screenPath, 'utf8');
+const compiledScreen = babel.transformSync(screenCode, {
+  presets: ['babel-preset-expo'],
+  filename: screenPath,
+});
+assert(compiledScreen && compiledScreen.code, 'CreditCardStatementEditScreen.js must compile cleanly with Babel');
+
+// Theme, Stack Header & Responsive Single-Screen Layout Contracts
+assert(screenCode.includes('useTheme()') && screenCode.includes('isDarkMode'), 'Must adapt to Light/Dark ThemeContext');
+assert(
+  screenCode.includes('useLayoutEffect') && screenCode.includes('navigation?.setOptions'),
+  'Must sync Stack header colors and title via useLayoutEffect'
+);
+assert(
+  screenCode.includes('useWindowDimensions') && screenCode.includes('useSafeAreaInsets'),
+  'Must use responsive window dimensions and safe area insets'
+);
+assert(
+  screenCode.includes('isCompact') &&
+    screenCode.includes('isCompactHeight') &&
+    screenCode.includes('maxWidth') &&
+    screenCode.includes('adjustsFontSizeToFit'),
+  'Must adapt cleanly to compact mobile screens and centered tablet layouts'
+);
+
+// Legacy hardcoded tokens & react-native-paper must be removed
+[
+  'react-native-paper',
+  'borderBottomLeftRadius: 40',
+  'color: "#334155"',
+  'color: "#1E293B"',
+  'color: "#0F172A"',
+  'backgroundColor: "#E2E8F0"',
+].forEach((legacyToken) => {
+  assert(!screenCode.includes(legacyToken), `Must remove legacy token: ${legacyToken}`);
+});
+
+// Common Form Sections, Due Date, Signed Opening Balance & Always-Pinned Footer
+assert(
+  screenCode.includes('heroAmountCard') &&
+    screenCode.includes('groupedCard') &&
+    screenCode.includes('bottomActionBar'),
+  'Must follow common form structure: Hero preview card, single grouped card, and pinned bottomActionBar'
+);
+assert(
+  !screenCode.includes('!isKeyboardVisible && ('),
+  'bottomActionBar must stay pinned and accessible without needing to dismiss the keyboard'
+);
+assert(
+  screenCode.includes('statementDate') &&
+    screenCode.includes('statement_date:') &&
+    screenCode.includes('dueDate') &&
+    screenCode.includes('due_date:'),
+  'Must support editing and saving both Statement Date and Due Date'
+);
+assert(
+  screenCode.includes('isOpeningNegative') &&
+    screenCode.includes('computeStatementClosingPreview') &&
+    screenCode.includes('formatStatementDateLabel') &&
+    screenCode.includes('toLocalDateKey') &&
+    screenCode.includes('parseLocalDateOnly'),
+  'Must use pure helpers for signed opening balance, live preview, and local date formatting'
+);
+assert(
+  screenCode.includes('<MuiDateTimePicker') &&
+    screenCode.includes('updateCreditCardStatement') &&
+    screenCode.includes("events.emit('statementChanged')"),
+  'Must preserve MuiDateTimePicker, updateCreditCardStatement persistence, and statementChanged event'
+);
+
+console.log('✓ All CreditCardStatementEditScreen Redesign tests passed successfully!');

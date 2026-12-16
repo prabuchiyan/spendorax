@@ -1,338 +1,1081 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import {
-    View,
-    Text,
-    ScrollView,
-    KeyboardAvoidingView,
-    Platform,
-    Alert,
-    TouchableOpacity,
+  ActivityIndicator,
+  Alert,
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
+  useWindowDimensions,
 } from 'react-native';
-import { TextInput, Button } from 'react-native-paper';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { updateCreditCardStatement } from '../services/creditCards';
 import events from '../services/events';
 import { useTheme } from '../context/ThemeContext';
 import MuiDateTimePicker from '../components/MuiDateTimePicker';
+import { formatCurrency } from '../utils/numberUtils';
+import { getReadableColor, getSoftTint } from '../utils/budgetDashboardUtils';
+import {
+  computeStatementClosingPreview,
+  formatStatementDateLabel,
+  parseLocalDateOnly,
+  parseSignedAmount,
+  sanitizeDecimalInput,
+  toLocalDateKey,
+} from '../utils/creditCardFormUtils';
+
+function formatSignedCurrency(amount, prefixSign = false) {
+  const num = Number(amount || 0);
+  if (num < 0) {
+    return `-${formatCurrency(Math.abs(num))}`;
+  }
+  if (prefixSign && num > 0) {
+    return `+${formatCurrency(num)}`;
+  }
+  return formatCurrency(num);
+}
 
 export default function CreditCardStatementEditScreen({ route, navigation }) {
-    const { isDarkMode, theme } = useTheme();
-    const { editData } = route.params || {};
-    const [statementDate, setStatementDate] = useState(editData?.statement_date ? String(editData.statement_date).slice(0, 10) : '');
-    const [showDatePicker, setShowDatePicker] = useState(false);
-    const [openingBalance, setOpeningBalance] = useState('0');
-    const [fees, setFees] = useState('0');
-    const [interest, setInterest] = useState('0');
-    const [refunds, setRefunds] = useState('0');
-    const [saving, setSaving] = useState(false);
+  const { isDarkMode, theme } = useTheme();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
+  const { editData } = route?.params || {};
 
-    useEffect(() => {
-        if (editData) {
-            if (editData.statement_date) {
-                setStatementDate(String(editData.statement_date).slice(0, 10));
-            }
-            setOpeningBalance(editData.opening_balance != null ? String(editData.opening_balance) : '0');
-            setFees(editData.fees != null ? String(editData.fees) : '0');
-            setInterest(editData.interest != null ? String(editData.interest) : '0');
-            setRefunds(editData.refunds != null ? String(editData.refunds) : '0');
-        }
-    }, [editData]);
+  const [statementDate, setStatementDate] = useState(
+    editData?.statement_date ? toLocalDateKey(String(editData.statement_date).slice(0, 10)) : ''
+  );
+  const [dueDate, setDueDate] = useState(
+    editData?.due_date ? toLocalDateKey(String(editData.due_date).slice(0, 10)) : ''
+  );
+  const [activeDateField, setActiveDateField] = useState(null); // 'statement' | 'due' | null
 
-    const parseVal = (v) => {
-        if (v == null) return 0;
-        const cleaned = String(v).replace(/,/g, '').trim();
-        const num = parseFloat(cleaned);
-        return isNaN(num) ? 0 : num;
-    };
+  const initialOpeningNum = Number(editData?.opening_balance ?? 0);
+  const [isOpeningNegative, setIsOpeningNegative] = useState(initialOpeningNum < 0);
+  const [openingBalance, setOpeningBalance] = useState(
+    editData?.opening_balance != null ? String(Math.abs(initialOpeningNum)) : '0'
+  );
+  const [fees, setFees] = useState(editData?.fees != null ? String(editData.fees) : '0');
+  const [interest, setInterest] = useState(editData?.interest != null ? String(editData.interest) : '0');
+  const [refunds, setRefunds] = useState(editData?.refunds != null ? String(editData.refunds) : '0');
+  const [saving, setSaving] = useState(false);
 
-    const purchases = Number(editData?.purchases || 0);
-    const calculatedClosing = Math.max(
-        0,
-        parseVal(openingBalance) + purchases + parseVal(fees) + parseVal(interest) - parseVal(refunds)
+  useEffect(() => {
+    if (!editData) return;
+    if (editData.statement_date) {
+      setStatementDate(toLocalDateKey(String(editData.statement_date).slice(0, 10)));
+    }
+    if (editData.due_date) {
+      setDueDate(toLocalDateKey(String(editData.due_date).slice(0, 10)));
+    }
+    const rawOpening = Number(editData.opening_balance ?? 0);
+    setIsOpeningNegative(Number.isFinite(rawOpening) && rawOpening < 0);
+    setOpeningBalance(
+      editData.opening_balance != null ? String(Math.abs(Number.isFinite(rawOpening) ? rawOpening : 0)) : '0'
     );
+    setFees(editData.fees != null ? String(editData.fees) : '0');
+    setInterest(editData.interest != null ? String(editData.interest) : '0');
+    setRefunds(editData.refunds != null ? String(editData.refunds) : '0');
+  }, [editData]);
 
-    async function handleSave() {
-        if (saving) return;
+  const isCompact = windowWidth < 360;
+  const isCompactHeight = windowHeight < 680;
+  const isTallScreen = windowHeight >= 760;
 
-        setSaving(true);
-        await new Promise(resolve => requestAnimationFrame(resolve)); // Allow UI to render the loading state on button
-        try {
-            const payload = {
-                opening_balance: parseVal(openingBalance),
-                fees: parseVal(fees),
-                interest: parseVal(interest),
-                refunds: parseVal(refunds),
-                statement_date: statementDate || undefined,
-            };
+  const layout = useMemo(() => {
+    const isWide = windowWidth >= 640;
+    const hPad = isCompact ? 11 : 14;
+    const sectionSpacing = isCompactHeight ? 8 : isTallScreen ? 12 : 10;
+    const rowPadVertical = isCompactHeight ? 8 : isTallScreen ? 12 : 10;
+    const heroPadVertical = isCompactHeight ? 10 : isTallScreen ? 14 : 12;
+    const heroAmountSize = isCompactHeight ? 26 : isTallScreen ? 31 : 28;
+    const avatarSize = isCompactHeight ? 30 : 34;
+    const ctaHeight = isCompactHeight ? 45 : 48;
+    const safeBottom = Math.max(insets?.bottom || 0, isCompactHeight ? 8 : 11);
 
-            if (editData && editData.id) {
-                await updateCreditCardStatement(editData.id, payload);
-                events.emit('statementChanged');
-            }
-            navigation.goBack();
-        } catch (error) {
-            console.error('Error saving statement details:', error);
-            Alert.alert('Error', 'Failed to save statement details. Please try again.');
-        } finally {
-            setSaving(false);
-        }
+    return {
+      isCompact,
+      isCompactHeight,
+      isWide,
+      hPad,
+      sectionSpacing,
+      rowPadVertical,
+      heroPadVertical,
+      heroAmountSize,
+      avatarSize,
+      ctaHeight,
+      safeBottom,
+    };
+  }, [windowWidth, isCompact, isCompactHeight, isTallScreen, insets?.bottom]);
+
+  const palette = useMemo(() => {
+    const primary = theme?.primary || '#4B7CF3';
+    if (isDarkMode) {
+      return {
+        bg: theme?.bg || '#0B0F17',
+        headerBg: theme?.headerBg || '#111827',
+        headerBorder: '#1F2937',
+        cardBg: theme?.cardBg || '#1E293B',
+        cardBorder: theme?.cardBorder || '#334155',
+        surfaceSubtle: '#131C2E',
+        textPrimary: theme?.textPrimary || '#F9FAFB',
+        textSecondary: theme?.textSecondary || '#94A3B8',
+        textMuted: '#64748B',
+        divider: '#293548',
+        primary,
+        primarySoft: 'rgba(75, 124, 243, 0.16)',
+        primaryBorder: 'rgba(96, 165, 250, 0.35)',
+        positive: '#34D399',
+        positiveBg: 'rgba(16, 185, 129, 0.14)',
+        negative: '#F87171',
+        negativeBg: 'rgba(239, 68, 68, 0.14)',
+        warning: '#FBBF24',
+      };
     }
 
-    const themeColor = editData?.card_color || "#4B7CF3";
+    return {
+      bg: theme?.bg || '#F8FAFC',
+      headerBg: theme?.headerBg || '#FFFFFF',
+      headerBorder: '#F1F5F9',
+      cardBg: theme?.cardBg || '#FFFFFF',
+      cardBorder: theme?.cardBorder || '#E2E8F0',
+      surfaceSubtle: '#F1F5F9',
+      textPrimary: theme?.textPrimary || '#111827',
+      textSecondary: theme?.textSecondary || '#64748B',
+      textMuted: '#94A3B8',
+      divider: '#F1F5F9',
+      primary,
+      primarySoft: '#EFF6FF',
+      primaryBorder: '#BFDBFE',
+      positive: '#059669',
+      positiveBg: '#ECFDF5',
+      negative: '#DC2626',
+      negativeBg: '#FEF2F2',
+      warning: '#D97706',
+    };
+  }, [isDarkMode, theme]);
 
-    return (
-        <KeyboardAvoidingView
-            style={{ flex: 1, backgroundColor: theme.bg }}
-            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+  useLayoutEffect(() => {
+    if (typeof navigation?.setOptions === 'function') {
+      navigation.setOptions({
+        title: 'Edit Statement',
+        headerStyle: {
+          backgroundColor: palette.headerBg,
+          elevation: 0,
+          shadowOpacity: 0,
+          borderBottomWidth: 1,
+          borderBottomColor: palette.headerBorder,
+        },
+        headerTitleStyle: {
+          fontSize: 18,
+          fontWeight: '700',
+          color: palette.textPrimary,
+        },
+        headerTintColor: palette.textPrimary,
+      });
+    }
+  }, [navigation, palette.headerBg, palette.headerBorder, palette.textPrimary]);
+
+  const cardTint = editData?.card_color || palette.primary;
+  const accentReadable = getReadableColor(cardTint, isDarkMode, palette.primary);
+  const accentSoftBg = getSoftTint(cardTint, isDarkMode, palette.primarySoft);
+  const accentSoftBorder = isDarkMode ? palette.primaryBorder : getSoftTint(cardTint, false, palette.primaryBorder);
+
+  const purchases = Number(editData?.purchases || 0);
+  const minimumDuePercent = Number(editData?.minimum_due_percent || 0);
+
+  const preview = useMemo(
+    () =>
+      computeStatementClosingPreview({
+        openingBalance,
+        isOpeningNegative,
+        purchases,
+        fees,
+        interest,
+        refunds,
+        minimumDuePercent,
+      }),
+    [openingBalance, isOpeningNegative, purchases, fees, interest, refunds, minimumDuePercent]
+  );
+
+  const originalClosing = Number(editData?.closing_balance ?? 0);
+  const balanceDelta = Math.round((preview.closingBalance - originalClosing) * 100) / 100;
+  const currentPayments = Number(editData?.payments || 0);
+  const isBillPaid =
+    Number(editData?.bill_is_paid) === 1 ||
+    String(editData?.bill_status || '').toLowerCase() === 'paid' ||
+    String(editData?.status || '').toLowerCase() === 'paid';
+  const isSettled =
+    preview.closingBalance <= 0 ||
+    (currentPayments > 0 && currentPayments >= preview.closingBalance) ||
+    (isBillPaid && Math.abs(balanceDelta) < 0.01);
+
+  const periodRangeText = useMemo(() => {
+    const startLabel = formatStatementDateLabel(editData?.statement_start);
+    const endLabel = formatStatementDateLabel(editData?.statement_end);
+    if (startLabel && endLabel) return `${startLabel} – ${endLabel}`;
+    return editData?.card_name ? 'Manual Statement Adjustment' : 'Statement Preview';
+  }, [editData?.statement_start, editData?.statement_end, editData?.card_name]);
+
+  const breakdownCols = useMemo(
+    () => [
+      {
+        key: 'opening',
+        label: 'Opening',
+        value: formatSignedCurrency(preview.opening),
+        color: preview.opening < 0 ? palette.positive : palette.textPrimary,
+      },
+      {
+        key: 'purchases',
+        label: 'Purchases',
+        value: formatSignedCurrency(preview.purchases, true),
+        color: palette.textPrimary,
+      },
+      {
+        key: 'feesInt',
+        label: 'Fees+Int',
+        value: formatSignedCurrency(preview.feesAndInterest, true),
+        color: preview.feesAndInterest > 0 ? palette.negative : palette.textPrimary,
+      },
+      {
+        key: 'refunds',
+        label: 'Refunds',
+        value: preview.refunds > 0 ? `-${formatCurrency(preview.refunds)}` : formatCurrency(0),
+        color: preview.refunds > 0 ? palette.positive : palette.textPrimary,
+      },
+    ],
+    [preview, palette]
+  );
+
+  const handleOpeningBalanceChange = (text) => {
+    const raw = String(text ?? '');
+    if (raw.includes('-')) {
+      setIsOpeningNegative(raw.trim().startsWith('-') ? true : !isOpeningNegative);
+    }
+    setOpeningBalance(sanitizeDecimalInput(raw));
+  };
+
+  const openDatePicker = (field) => {
+    if (saving) return;
+    Keyboard.dismiss();
+    setActiveDateField(field);
+  };
+
+  async function handleSave() {
+    if (saving) return;
+    Keyboard.dismiss();
+    setSaving(true);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    try {
+      const payload = {
+        opening_balance: parseSignedAmount(openingBalance, isOpeningNegative),
+        fees: Math.max(0, parseSignedAmount(fees, false)),
+        interest: Math.max(0, parseSignedAmount(interest, false)),
+        refunds: Math.max(0, parseSignedAmount(refunds, false)),
+        statement_date: statementDate || undefined,
+        due_date: dueDate || undefined,
+      };
+
+      if (editData && editData.id) {
+        await updateCreditCardStatement(editData.id, payload);
+        events.emit('statementChanged');
+      }
+      navigation.goBack();
+    } catch (error) {
+      console.error('Error saving statement details:', error);
+      Alert.alert('Error', 'Failed to save statement details. Please try again.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const avatarDim = {
+    width: layout.avatarSize,
+    height: layout.avatarSize,
+    borderRadius: layout.avatarSize / 2,
+  };
+
+  const dateFields = [
+    {
+      key: 'statement',
+      label: 'STATEMENT DATE',
+      value: statementDate,
+      icon: 'calendar-month-outline',
+    },
+    {
+      key: 'due',
+      label: 'DUE DATE',
+      value: dueDate,
+      icon: 'calendar-clock-outline',
+    },
+  ];
+
+  const feeInterestFields = [
+    {
+      key: 'fees',
+      label: 'FEES',
+      value: fees,
+      onChange: (v) => setFees(sanitizeDecimalInput(v)),
+      returnKeyType: 'next',
+    },
+    {
+      key: 'interest',
+      label: 'INTEREST',
+      value: interest,
+      onChange: (v) => setInterest(sanitizeDecimalInput(v)),
+      returnKeyType: 'next',
+    },
+  ];
+
+  const activePickerInitialDate =
+    parseLocalDateOnly(activeDateField === 'due' ? dueDate : statementDate) || new Date();
+
+  return (
+    <KeyboardAvoidingView
+      style={[styles.container, { backgroundColor: palette.bg }]}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <View
+        pointerEvents={saving ? 'none' : 'auto'}
+        style={[styles.container, { opacity: saving ? 0.65 : 1 }]}
+      >
+        <ScrollView
+          style={styles.container}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          bounces={false}
+          contentContainerStyle={[
+            styles.scrollBody,
+            {
+              paddingHorizontal: layout.hPad,
+              paddingTop: layout.isCompactHeight ? 8 : 10,
+              paddingBottom: 12,
+            },
+            layout.isWide && styles.wideContainer,
+          ]}
         >
-            <ScrollView
-                showsVerticalScrollIndicator={false}
-                keyboardShouldPersistTaps="handled"
-                contentContainerStyle={{ flexGrow: 1 }}
-            >
-                {/* ── HEADER ── */}
-                <View
-                    style={{
-                        backgroundColor: themeColor,
-                        padding: 24,
-                        paddingTop: 32,
-                        paddingBottom: 40,
-                        borderBottomLeftRadius: 40,
-                        borderBottomRightRadius: 40,
-                        marginBottom: 32,
-                    }}
+          {/* 1. COMPACT LIVE STATEMENT BALANCE HERO & INLINE CALCULATION PREVIEW */}
+          <View
+            style={[
+              styles.heroAmountCard,
+              {
+                backgroundColor: accentSoftBg,
+                borderColor: accentSoftBorder,
+                paddingVertical: layout.heroPadVertical,
+                marginBottom: layout.sectionSpacing,
+              },
+              !isDarkMode && styles.cardShadowLight,
+            ]}
+          >
+            <View style={styles.heroHeaderRow}>
+              <View style={styles.heroTitleLeft}>
+                <MaterialCommunityIcons
+                  name="file-document-edit-outline"
+                  size={15}
+                  color={accentReadable}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.heroEyebrow, { color: accentReadable }]}
                 >
-                    <View style={{ flexDirection: "row", alignItems: "center" }}>
-                        <View
-                            style={{
-                                width: 64,
-                                height: 64,
-                                borderRadius: 20,
-                                backgroundColor: "rgba(255,255,255,0.2)",
-                                justifyContent: "center",
-                                alignItems: "center",
-                                marginRight: 16,
-                            }}
+                  {editData?.card_name
+                    ? `${String(editData.card_name).toUpperCase()} · BALANCE`
+                    : 'NEW STATEMENT BALANCE'}
+                </Text>
+              </View>
+
+              <View style={styles.heroBadgesRight}>
+                {Math.abs(balanceDelta) >= 0.01 && (
+                  <View
+                    style={[
+                      styles.deltaPill,
+                      {
+                        backgroundColor: palette.cardBg,
+                        borderColor: palette.cardBorder,
+                      },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.deltaPillText,
+                        { color: balanceDelta > 0 ? palette.warning : palette.positive },
+                      ]}
+                    >
+                      {balanceDelta > 0
+                        ? `+${formatCurrency(balanceDelta)}`
+                        : `-${formatCurrency(Math.abs(balanceDelta))}`}
+                    </Text>
+                  </View>
+                )}
+
+                <View
+                  style={[
+                    styles.statusPill,
+                    {
+                      backgroundColor: isSettled ? palette.positiveBg : palette.cardBg,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.statusPillText,
+                      { color: isSettled ? palette.positive : accentReadable },
+                    ]}
+                  >
+                    {isSettled ? 'PAID' : 'DUE'}
+                  </Text>
+                </View>
+              </View>
+            </View>
+
+            <View style={styles.heroAmountRow}>
+              <Text
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.72}
+                style={[
+                  styles.heroBalanceText,
+                  {
+                    fontSize: layout.heroAmountSize,
+                    color: accentReadable,
+                  },
+                ]}
+              >
+                {formatCurrency(preview.closingBalance)}
+              </Text>
+
+              <View style={styles.heroMetaRight}>
+                {preview.minimumDue > 0 && (
+                  <Text numberOfLines={1} style={[styles.heroSubValue, { color: palette.textSecondary }]}>
+                    Min {formatCurrency(preview.minimumDue)}
+                  </Text>
+                )}
+                <Text numberOfLines={1} style={[styles.heroPeriodText, { color: palette.textSecondary }]}>
+                  {periodRangeText}
+                </Text>
+              </View>
+            </View>
+
+            {/* 1-Row Inline Calculation Strip */}
+            <View
+              style={[
+                styles.overviewCard,
+                {
+                  backgroundColor: palette.cardBg,
+                  borderColor: palette.cardBorder,
+                },
+              ]}
+            >
+              {breakdownCols.map((col, idx) => (
+                <React.Fragment key={col.key}>
+                  {idx > 0 && <View style={[styles.kpiDivider, { backgroundColor: palette.divider }]} />}
+                  <View style={styles.overviewKpiCol}>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.overviewKpiLabel, { color: palette.textSecondary }]}
+                    >
+                      {col.label}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      minimumFontScale={0.7}
+                      style={[styles.overviewKpiValue, { color: col.color }]}
+                    >
+                      {col.value}
+                    </Text>
+                  </View>
+                </React.Fragment>
+              ))}
+            </View>
+          </View>
+
+          {/* 2. SINGLE INSET-GROUPED FORM CARD */}
+          <View
+            style={[
+              styles.groupedCard,
+              {
+                backgroundColor: palette.cardBg,
+                borderColor: palette.cardBorder,
+              },
+              !isDarkMode && styles.cardShadowLight,
+            ]}
+          >
+            {/* Row 1: Side-by-side Statement Date & Due Date */}
+            <View style={styles.splitRow}>
+              {dateFields.map((df, idx) => {
+                const formatted = formatStatementDateLabel(df.value);
+                return (
+                  <React.Fragment key={df.key}>
+                    {idx > 0 && (
+                      <View style={[styles.verticalDivider, { backgroundColor: palette.divider }]} />
+                    )}
+                    <TouchableOpacity
+                      activeOpacity={0.75}
+                      disabled={saving}
+                      onPress={() => openDatePicker(df.key)}
+                      style={[styles.splitDateCell, { paddingVertical: layout.rowPadVertical }]}
+                    >
+                      <View
+                        style={[
+                          styles.smallAvatar,
+                          { backgroundColor: accentSoftBg },
+                        ]}
+                      >
+                        <MaterialCommunityIcons name={df.icon} size={16} color={accentReadable} />
+                      </View>
+                      <View style={styles.splitTextCol}>
+                        <Text numberOfLines={1} style={[styles.fieldLabel, { color: palette.textSecondary }]}>
+                          {df.label}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.8}
+                          style={[
+                            styles.dateValueText,
+                            { color: formatted ? palette.textPrimary : palette.textMuted },
+                          ]}
                         >
-                            <MaterialCommunityIcons
-                                name="file-document-edit-outline"
-                                size={32}
-                                color="#FFF"
-                            />
-                        </View>
-                        <View style={{ flex: 1 }}>
-                            <Text style={{ color: "#FFF", fontSize: 26, fontWeight: "900", letterSpacing: 0.5 }}>
-                                Edit Statement
-                            </Text>
-                            <Text style={{ color: "rgba(255,255,255,0.85)", marginTop: 6, fontSize: 14 }}>
-                                Manually adjust statement values
-                            </Text>
-                        </View>
-                    </View>
+                          {formatted || 'Select Date'}
+                        </Text>
+                      </View>
+                      <MaterialCommunityIcons name="pencil-outline" size={14} color={accentReadable} />
+                    </TouchableOpacity>
+                  </React.Fragment>
+                );
+              })}
+            </View>
+
+            <View style={[styles.fullDivider, { backgroundColor: palette.divider }]} />
+
+            {/* Row 2: Opening Balance (with -/+ sign toggle for negative balances) */}
+            <View style={[styles.singleRowPad, { paddingVertical: layout.rowPadVertical }]}>
+              <View
+                style={[
+                  styles.rowAvatar,
+                  avatarDim,
+                  {
+                    backgroundColor: isOpeningNegative ? palette.positiveBg : accentSoftBg,
+                  },
+                ]}
+              >
+                <MaterialCommunityIcons
+                  name="scale-balance"
+                  size={17}
+                  color={isOpeningNegative ? palette.positive : accentReadable}
+                />
+              </View>
+
+              <View style={styles.rowContent}>
+                <View style={styles.labelWithBadgeRow}>
+                  <Text style={[styles.fieldLabel, { color: palette.textSecondary }]}>
+                    OPENING BALANCE
+                  </Text>
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    disabled={saving}
+                    onPress={() => {
+                      Keyboard.dismiss();
+                      setIsOpeningNegative((prev) => !prev);
+                    }}
+                    style={[
+                      styles.signTogglePill,
+                      {
+                        backgroundColor: palette.surfaceSubtle,
+                        borderColor: isOpeningNegative ? palette.positive : palette.cardBorder,
+                      },
+                    ]}
+                  >
+                    <MaterialCommunityIcons
+                      name={isOpeningNegative ? 'minus-circle-outline' : 'plus-circle-outline'}
+                      size={12}
+                      color={isOpeningNegative ? palette.positive : palette.textSecondary}
+                    />
+                    <Text
+                      style={[
+                        styles.signToggleText,
+                        { color: isOpeningNegative ? palette.positive : palette.textSecondary },
+                      ]}
+                    >
+                      {isOpeningNegative ? 'Credit (-)' : 'Debit (+)'}
+                    </Text>
+                  </TouchableOpacity>
                 </View>
 
-                {/* ── FORM ── */}
-                <View style={{ paddingHorizontal: 24, flex: 1 }}>
-
-                    {/* ── STATEMENT DATE ── */}
-                    <View style={{ marginBottom: 20 }}>
-                        <Text style={{ fontSize: 13, color: theme.textSecondary, fontWeight: "700", marginBottom: 8, marginLeft: 4 }}>
-                            STATEMENT DATE
-                        </Text>
-                        <TouchableOpacity
-                            activeOpacity={0.7}
-                            onPress={() => setShowDatePicker(true)}
-                            style={{
-                                flexDirection: 'row',
-                                alignItems: 'center',
-                                justifyContent: 'space-between',
-                                backgroundColor: theme.inputBg,
-                                borderWidth: 1,
-                                borderColor: theme.border,
-                                borderRadius: 8,
-                                paddingHorizontal: 16,
-                                paddingVertical: 14,
-                            }}
-                        >
-                            <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                                <MaterialCommunityIcons name="calendar" size={20} color={themeColor} style={{ marginRight: 10 }} />
-                                <Text style={{ fontSize: 16, fontWeight: '600', color: theme.textPrimary }}>
-                                    {statementDate ? new Date(statementDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : 'Select Date'}
-                                </Text>
-                            </View>
-                            <MaterialCommunityIcons name="pencil" size={16} color={themeColor} />
-                        </TouchableOpacity>
-                    </View>
-
-                    {/* ── OPENING BALANCE ── */}
-                    <View style={{ marginBottom: 20 }}>
-                        <Text style={{ fontSize: 13, color: theme.textSecondary, fontWeight: "700", marginBottom: 8, marginLeft: 4 }}>
-                            OPENING BALANCE
-                        </Text>
-                        <TextInput
-                            mode="outlined"
-                            keyboardType="numeric"
-                            value={openingBalance}
-                            onChangeText={setOpeningBalance}
-                            outlineColor={theme.border}
-                            activeOutlineColor={themeColor}
-                            style={{ backgroundColor: theme.inputBg, fontSize: 18, fontWeight: '600' }}
-                            disabled={saving}
-                            left={<TextInput.Affix text="₹ " textStyle={{ fontSize: 18, color: '#94A3B8', fontWeight: '600' }} />}
-                        />
-                    </View>
-
-                    {/* ── FEES & INTEREST ── */}
-                    <View style={{ flexDirection: 'row', marginBottom: 20 }}>
-                        <View style={{ flex: 1, marginRight: 8 }}>
-                            <Text style={{ fontSize: 13, color: theme.textSecondary, fontWeight: "700", marginBottom: 8, marginLeft: 4 }}>FEES</Text>
-                            <TextInput
-                                mode="outlined"
-                                keyboardType="numeric"
-                                value={fees}
-                                onChangeText={setFees}
-                                outlineColor={theme.border}
-                                activeOutlineColor={themeColor}
-                                style={{ backgroundColor: theme.inputBg, fontSize: 16, fontWeight: '600' }}
-                                disabled={saving}
-                                left={<TextInput.Affix text="₹ " textStyle={{ color: '#94A3B8' }} />}
-                            />
-                        </View>
-                        <View style={{ flex: 1, marginLeft: 8 }}>
-                            <Text style={{ fontSize: 13, color: theme.textSecondary, fontWeight: "700", marginBottom: 8, marginLeft: 4 }}>INTEREST</Text>
-                            <TextInput
-                                mode="outlined"
-                                keyboardType="numeric"
-                                value={interest}
-                                onChangeText={setInterest}
-                                outlineColor={theme.border}
-                                activeOutlineColor={themeColor}
-                                style={{ backgroundColor: theme.inputBg, fontSize: 16, fontWeight: '600' }}
-                                disabled={saving}
-                                left={<TextInput.Affix text="₹ " textStyle={{ color: '#94A3B8' }} />}
-                            />
-                        </View>
-                    </View>
-
-                    {/* ── REFUNDS ── */}
-                    <View style={{ marginBottom: 24 }}>
-                        <Text style={{ fontSize: 13, color: theme.textSecondary, fontWeight: "700", marginBottom: 8, marginLeft: 4 }}>
-                            REFUNDS
-                        </Text>
-                        <TextInput
-                            mode="outlined"
-                            keyboardType="numeric"
-                            value={refunds}
-                            onChangeText={setRefunds}
-                            outlineColor={theme.border}
-                            activeOutlineColor={themeColor}
-                            style={{ backgroundColor: theme.inputBg, fontSize: 18, fontWeight: '600' }}
-                            disabled={saving}
-                            left={<TextInput.Affix text="₹ " textStyle={{ fontSize: 18, color: '#94A3B8', fontWeight: '600' }} />}
-                        />
-                    </View>
-
-                    {/* ── CALCULATION PREVIEW ── */}
-                    <View
-                        style={{
-                            backgroundColor: theme.cardBg,
-                            borderRadius: 20,
-                            padding: 20,
-                            borderWidth: 1,
-                            borderColor: theme.border,
-                            marginBottom: 24,
-                        }}
-                    >
-                        <View style={{ flexDirection: "row", alignItems: "center", marginBottom: 14 }}>
-                            <MaterialCommunityIcons name="calculator-variant-outline" size={20} color={themeColor} />
-                            <Text style={{ fontSize: 13, fontWeight: "800", color: "#334155", marginLeft: 8, letterSpacing: 0.3 }}>
-                                STATEMENT CALCULATION PREVIEW
-                            </Text>
-                        </View>
-
-                        <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 8 }}>
-                            <Text style={{ fontSize: 14, color: theme.textSecondary }}>Opening Balance</Text>
-                            <Text style={{ fontSize: 14, fontWeight: "600", color: "#1E293B" }}>
-                                ₹{parseVal(openingBalance).toFixed(2)}
-                            </Text>
-                        </View>
-
-                        <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 8 }}>
-                            <Text style={{ fontSize: 14, color: theme.textSecondary }}>Purchases & Debits</Text>
-                            <Text style={{ fontSize: 14, fontWeight: "600", color: "#1E293B" }}>
-                                + ₹{purchases.toFixed(2)}
-                            </Text>
-                        </View>
-
-                        {parseVal(fees) > 0 && (
-                            <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 8 }}>
-                                <Text style={{ fontSize: 14, color: theme.textSecondary }}>Fees</Text>
-                                <Text style={{ fontSize: 14, fontWeight: "600", color: "#DC2626" }}>
-                                    + ₹{parseVal(fees).toFixed(2)}
-                                </Text>
-                            </View>
-                        )}
-
-                        {parseVal(interest) > 0 && (
-                            <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 8 }}>
-                                <Text style={{ fontSize: 14, color: theme.textSecondary }}>Interest</Text>
-                                <Text style={{ fontSize: 14, fontWeight: "600", color: "#DC2626" }}>
-                                    + ₹{parseVal(interest).toFixed(2)}
-                                </Text>
-                            </View>
-                        )}
-
-                        {parseVal(refunds) > 0 && (
-                            <View style={{ flexDirection: "row", justifyContent: "space-between", marginBottom: 8 }}>
-                                <Text style={{ fontSize: 14, color: theme.textSecondary }}>Refunds</Text>
-                                <Text style={{ fontSize: 14, fontWeight: "600", color: "#059669" }}>
-                                    - ₹{parseVal(refunds).toFixed(2)}
-                                </Text>
-                            </View>
-                        )}
-
-                        <View style={{ height: 1, backgroundColor: "#E2E8F0", marginVertical: 10 }} />
-
-                        <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-                            <Text style={{ fontSize: 15, fontWeight: "800", color: "#0F172A" }}>
-                                New Statement Balance
-                            </Text>
-                            <Text style={{ fontSize: 18, fontWeight: "900", color: themeColor }}>
-                                ₹{calculatedClosing.toFixed(2)}
-                            </Text>
-                        </View>
-                    </View>
-
-                    {/* SPACER TO PUSH BUTTON TO BOTTOM */}
-                    <View style={{ flex: 1, minHeight: 20 }} />
-
-                    <Button
-                        mode="contained"
-                        onPress={handleSave}
-                        loading={saving}
-                        disabled={saving}
-                        buttonColor={themeColor}
-                        style={{ borderRadius: 16, paddingVertical: 8, marginBottom: 24 }}
-                        labelStyle={{ fontSize: 18, fontWeight: "800", color: "#FFF", letterSpacing: 0.5 }}
-                    >
-                        Update Statement
-                    </Button>
+                <View style={styles.inlineInputRow}>
+                  <Text
+                    style={[
+                      styles.currencyAffix,
+                      { color: isOpeningNegative ? palette.positive : palette.textSecondary },
+                    ]}
+                  >
+                    {isOpeningNegative ? '-₹' : '₹'}
+                  </Text>
+                  <TextInput
+                    value={openingBalance}
+                    onChangeText={handleOpeningBalanceChange}
+                    placeholder="0.00"
+                    placeholderTextColor={palette.textMuted}
+                    keyboardType="decimal-pad"
+                    returnKeyType="next"
+                    editable={!saving}
+                    selectionColor={accentReadable}
+                    cursorColor={accentReadable}
+                    underlineColorAndroid="transparent"
+                    style={[
+                      styles.rowInput,
+                      styles.tabularNum,
+                      { color: palette.textPrimary },
+                      Platform.OS === 'web' && { outlineStyle: 'none' },
+                    ]}
+                  />
                 </View>
-            </ScrollView>
+              </View>
 
-            <MuiDateTimePicker
-                visible={showDatePicker}
-                initialDate={statementDate ? new Date(statementDate) : new Date()}
-                hideTime={true}
-                onClose={() => setShowDatePicker(false)}
-                onSelect={(d) => {
-                    const yyyy = d.getFullYear();
-                    const mm = String(d.getMonth() + 1).padStart(2, '0');
-                    const dd = String(d.getDate()).padStart(2, '0');
-                    setStatementDate(`${yyyy}-${mm}-${dd}`);
-                    setShowDatePicker(false);
-                }}
-            />
-        </KeyboardAvoidingView>
-    );
+              {String(openingBalance).length > 0 && (
+                <TouchableOpacity
+                  onPress={() => {
+                    setOpeningBalance('');
+                    setIsOpeningNegative(false);
+                  }}
+                  disabled={saving}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <MaterialCommunityIcons name="close-circle" size={17} color={palette.textMuted} />
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <View style={[styles.fullDivider, { backgroundColor: palette.divider }]} />
+
+            {/* Row 3: Side-by-side Fees & Interest */}
+            <View style={styles.splitRow}>
+              {feeInterestFields.map((field, idx) => (
+                <React.Fragment key={field.key}>
+                  {idx > 0 && (
+                    <View style={[styles.verticalDivider, { backgroundColor: palette.divider }]} />
+                  )}
+                  <View style={[styles.splitCell, { paddingVertical: layout.rowPadVertical }]}>
+                    <Text style={[styles.fieldLabel, { color: palette.textSecondary }]}>
+                      {field.label}
+                    </Text>
+                    <View style={styles.inlineInputRow}>
+                      <Text style={[styles.currencyAffix, { color: palette.textSecondary }]}>₹</Text>
+                      <TextInput
+                        value={field.value}
+                        onChangeText={field.onChange}
+                        placeholder="0.00"
+                        placeholderTextColor={palette.textMuted}
+                        keyboardType="decimal-pad"
+                        returnKeyType={field.returnKeyType}
+                        editable={!saving}
+                        selectionColor={accentReadable}
+                        cursorColor={accentReadable}
+                        underlineColorAndroid="transparent"
+                        style={[
+                          styles.rowInput,
+                          styles.tabularNum,
+                          { color: palette.textPrimary },
+                          Platform.OS === 'web' && { outlineStyle: 'none' },
+                        ]}
+                      />
+                    </View>
+                  </View>
+                </React.Fragment>
+              ))}
+            </View>
+
+            <View style={[styles.fullDivider, { backgroundColor: palette.divider }]} />
+
+            {/* Row 4: Refunds */}
+            <View style={[styles.singleRowPad, { paddingVertical: layout.rowPadVertical }]}>
+              <View
+                style={[
+                  styles.rowAvatar,
+                  avatarDim,
+                  { backgroundColor: palette.positiveBg },
+                ]}
+              >
+                <MaterialCommunityIcons name="cash-refund" size={17} color={palette.positive} />
+              </View>
+
+              <View style={styles.rowContent}>
+                <Text style={[styles.fieldLabel, { color: palette.textSecondary }]}>
+                  REFUNDS
+                </Text>
+                <View style={styles.inlineInputRow}>
+                  <Text style={[styles.currencyAffix, { color: palette.positive }]}>₹</Text>
+                  <TextInput
+                    value={refunds}
+                    onChangeText={(v) => setRefunds(sanitizeDecimalInput(v))}
+                    placeholder="0.00"
+                    placeholderTextColor={palette.textMuted}
+                    keyboardType="decimal-pad"
+                    returnKeyType="done"
+                    onSubmitEditing={() => Keyboard.dismiss()}
+                    editable={!saving}
+                    selectionColor={accentReadable}
+                    cursorColor={accentReadable}
+                    underlineColorAndroid="transparent"
+                    style={[
+                      styles.rowInput,
+                      styles.tabularNum,
+                      { color: palette.textPrimary },
+                      Platform.OS === 'web' && { outlineStyle: 'none' },
+                    ]}
+                  />
+                </View>
+              </View>
+
+              {String(refunds).length > 0 && (
+                <TouchableOpacity
+                  onPress={() => setRefunds('')}
+                  disabled={saving}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                >
+                  <MaterialCommunityIcons name="close-circle" size={17} color={palette.textMuted} />
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
+        </ScrollView>
+
+        {/* ALWAYS-PINNED BOTTOM ACTION BAR */}
+        <View
+          style={[
+            styles.bottomActionBar,
+            {
+              backgroundColor: palette.cardBg,
+              borderTopColor: palette.cardBorder,
+              paddingHorizontal: layout.hPad,
+              paddingBottom: layout.safeBottom,
+            },
+          ]}
+        >
+          <View style={layout.isWide ? styles.wideContainer : undefined}>
+            <TouchableOpacity
+              onPress={handleSave}
+              disabled={saving}
+              activeOpacity={0.85}
+              style={[
+                styles.primarySaveBtn,
+                {
+                  height: layout.ctaHeight,
+                  backgroundColor: cardTint,
+                  shadowColor: cardTint,
+                },
+                saving && { opacity: 0.7 },
+              ]}
+            >
+              {saving ? (
+                <ActivityIndicator size="small" color="#FFFFFF" />
+              ) : (
+                <View style={styles.primaryBtnInner}>
+                  <MaterialCommunityIcons name="check-circle-outline" size={18} color="#FFFFFF" />
+                  <Text style={styles.primarySaveBtnText}>Update Statement</Text>
+                </View>
+              )}
+            </TouchableOpacity>
+          </View>
+        </View>
+      </View>
+
+      <MuiDateTimePicker
+        visible={Boolean(activeDateField)}
+        initialDate={activePickerInitialDate}
+        hideTime={true}
+        onClose={() => setActiveDateField(null)}
+        onSelect={(d) => {
+          const pickedKey = toLocalDateKey(d);
+          if (pickedKey) {
+            if (activeDateField === 'due') {
+              setDueDate(pickedKey);
+            } else {
+              setStatementDate(pickedKey);
+            }
+          }
+          setActiveDateField(null);
+        }}
+      />
+    </KeyboardAvoidingView>
+  );
 }
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+  },
+  wideContainer: {
+    width: '100%',
+    maxWidth: 680,
+    alignSelf: 'center',
+  },
+  scrollBody: {
+    flexGrow: 1,
+  },
+  cardShadowLight: {
+    ...Platform.select({
+      ios: {
+        shadowColor: '#0F172A',
+        shadowOffset: { width: 0, height: 3 },
+        shadowOpacity: 0.05,
+        shadowRadius: 8,
+      },
+      android: {
+        elevation: 2,
+      },
+      default: {},
+    }),
+  },
+
+  /* 1. Hero Statement Preview Card */
+  heroAmountCard: {
+    borderRadius: 16,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+  },
+  heroHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 4,
+  },
+  heroTitleLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  heroEyebrow: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    letterSpacing: 0.6,
+  },
+  heroBadgesRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+  },
+  deltaPill: {
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  deltaPillText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  statusPill: {
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
+  },
+  statusPillText: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.4,
+  },
+  heroAmountRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginBottom: 8,
+  },
+  heroBalanceText: {
+    fontWeight: '900',
+    fontVariant: ['tabular-nums'],
+    flexShrink: 1,
+  },
+  heroMetaRight: {
+    alignItems: 'flex-end',
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  heroSubValue: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  heroPeriodText: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    marginTop: 1,
+  },
+  overviewCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingVertical: 7,
+    paddingHorizontal: 4,
+  },
+  overviewKpiCol: {
+    flex: 1,
+    alignItems: 'center',
+    paddingHorizontal: 3,
+    minWidth: 0,
+  },
+  kpiDivider: {
+    width: 1,
+    height: 22,
+  },
+  overviewKpiLabel: {
+    fontSize: 9.5,
+    fontWeight: '600',
+  },
+  overviewKpiValue: {
+    fontSize: 12,
+    fontWeight: '800',
+    marginTop: 1,
+    fontVariant: ['tabular-nums'],
+  },
+
+  /* 2. Single Inset-Grouped Card */
+  groupedCard: {
+    borderRadius: 18,
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  singleRowPad: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+  },
+  rowAvatar: {
+    justifyContent: 'center',
+    alignItems: 'center',
+    flexShrink: 0,
+  },
+  smallAvatar: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    justifyContent: 'center',
+    alignItems: 'center',
+    flexShrink: 0,
+  },
+  rowContent: {
+    flex: 1,
+    minWidth: 0,
+    marginLeft: 11,
+    marginRight: 6,
+  },
+  labelWithBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 2,
+  },
+  fieldLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+    marginBottom: 2,
+  },
+  signTogglePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  signToggleText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  inlineInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  currencyAffix: {
+    fontSize: 16,
+    fontWeight: '800',
+    marginRight: 4,
+  },
+  rowInput: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 16,
+    fontWeight: '700',
+    padding: 0,
+    margin: 0,
+  },
+  dateValueText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+  },
+  tabularNum: {
+    fontVariant: ['tabular-nums'],
+  },
+  fullDivider: {
+    height: 1,
+    marginHorizontal: 14,
+  },
+  splitRow: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    paddingHorizontal: 12,
+  },
+  splitDateCell: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
+  },
+  splitTextCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  splitCell: {
+    flex: 1,
+    minWidth: 0,
+  },
+  verticalDivider: {
+    width: 1,
+    marginHorizontal: 10,
+    marginVertical: 8,
+  },
+
+  /* 3. Always-Pinned Bottom Action Bar */
+  bottomActionBar: {
+    paddingTop: 10,
+    borderTopWidth: 1,
+  },
+  primarySaveBtn: {
+    borderRadius: 14,
+    justifyContent: 'center',
+    alignItems: 'center',
+    elevation: 4,
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2,
+    shadowRadius: 5,
+  },
+  primaryBtnInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  primarySaveBtnText: {
+    fontSize: 15.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    letterSpacing: 0.2,
+  },
+});
