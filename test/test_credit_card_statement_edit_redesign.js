@@ -145,12 +145,13 @@ assert(
   screenCode.includes('heroAmountCard') &&
     screenCode.includes('groupedCard') &&
     screenCode.includes('bottomActionBar') &&
-    screenCode.includes('overviewGridRow'),
-  'Must follow common form structure: Hero preview card (2x2 breakdown grid), grouped cards, and pinned bottomActionBar'
+    screenCode.includes('overviewGridRow') &&
+    screenCode.includes('heroSubRow'),
+  'Must follow common form structure: 2-line Hero preview card (2x2 breakdown grid), grouped cards, and pinned bottomActionBar'
 );
 assert(
-  !screenCode.includes('smallAvatar'),
-  'Split date cells must not squeeze a side smallAvatar circle next to STATEMENT DATE label so text never truncates'
+  !screenCode.includes('smallAvatar') && !screenCode.includes('splitDateCell'),
+  'Statement Date and Due Date must render on two full-width rows instead of a cramped splitDateCell'
 );
 assert(
   screenCode.includes('activePickerInitialDate = useMemo'),

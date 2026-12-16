@@ -76,6 +76,23 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
   const [interest, setInterest] = useState(editData?.interest != null ? String(editData.interest) : '0');
   const [refunds, setRefunds] = useState(editData?.refunds != null ? String(editData.refunds) : '0');
   const [saving, setSaving] = useState(false);
+  const [isKeyboardVisible, setIsKeyboardVisible] = useState(false);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return undefined;
+    const showSub = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow',
+      () => setIsKeyboardVisible(true)
+    );
+    const hideSub = Keyboard.addListener(
+      Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide',
+      () => setIsKeyboardVisible(false)
+    );
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, []);
 
   useEffect(() => {
     if (!editData) return;
@@ -101,13 +118,14 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
   const layout = useMemo(() => {
     const isWide = windowWidth >= 640;
     const hPad = isCompact ? 12 : 16;
-    const sectionSpacing = isCompactHeight ? 10 : isTallScreen ? 15 : 12;
-    const rowPadVertical = isCompactHeight ? 10 : isTallScreen ? 15 : 12;
-    const heroPadVertical = isCompactHeight ? 11 : isTallScreen ? 16 : 13;
+    const sectionSpacing = isCompactHeight ? 8 : isTallScreen ? 14 : 11;
+    const rowPadVertical = isCompactHeight ? 9 : isTallScreen ? 14 : 11;
+    const heroPadVertical = isCompactHeight ? 10 : isTallScreen ? 15 : 12;
     const heroAmountSize = isCompactHeight ? 27 : isTallScreen ? 32 : 29;
     const avatarSize = isCompactHeight ? 32 : 36;
-    const ctaHeight = isCompactHeight ? 46 : 50;
-    const safeBottom = Math.max(insets?.bottom || 0, isCompactHeight ? 10 : 12);
+    const ctaHeight = isCompactHeight ? 45 : 50;
+    const safeBottom = Math.max(insets?.bottom || 0, isCompactHeight ? 8 : 12);
+    const distributeCards = !isKeyboardVisible && windowHeight >= 700 && windowHeight <= 920;
 
     return {
       isCompact,
@@ -121,8 +139,9 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
       avatarSize,
       ctaHeight,
       safeBottom,
+      distributeCards,
     };
-  }, [windowWidth, isCompact, isCompactHeight, isTallScreen, insets?.bottom]);
+  }, [windowWidth, windowHeight, isCompact, isCompactHeight, isTallScreen, isKeyboardVisible, insets?.bottom]);
 
   const palette = useMemo(() => {
     const primary = theme?.primary || '#4B7CF3';
@@ -376,8 +395,9 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
             styles.scrollBody,
             {
               paddingHorizontal: layout.hPad,
-              paddingTop: layout.isCompactHeight ? 10 : 14,
-              paddingBottom: 14,
+              paddingTop: layout.distributeCards ? 8 : layout.isCompactHeight ? 10 : 14,
+              paddingBottom: layout.distributeCards ? 8 : 14,
+              justifyContent: layout.distributeCards ? 'space-evenly' : 'flex-start',
             },
             layout.isWide && styles.wideContainer,
           ]}
@@ -390,7 +410,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
                 backgroundColor: accentSoftBg,
                 borderColor: accentSoftBorder,
                 paddingVertical: layout.heroPadVertical,
-                marginBottom: layout.sectionSpacing,
+                marginBottom: layout.distributeCards ? 0 : layout.sectionSpacing,
               },
               !isDarkMode && styles.cardShadowLight,
             ]}
@@ -457,7 +477,8 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
               </View>
             </View>
 
-            <View style={styles.heroAmountRow}>
+            {/* Line 1: Full-width Statement Balance */}
+            <View style={styles.heroAmountLine}>
               <Text
                 numberOfLines={1}
                 adjustsFontSizeToFit
@@ -472,17 +493,32 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
               >
                 {formatCurrency(preview.closingBalance)}
               </Text>
+            </View>
 
-              <View style={styles.heroMetaRight}>
-                {preview.minimumDue > 0 && (
-                  <Text numberOfLines={1} style={[styles.heroSubValue, { color: palette.textSecondary }]}>
-                    Min Due {formatCurrency(preview.minimumDue)}
-                  </Text>
-                )}
-                <Text numberOfLines={1} style={[styles.heroPeriodText, { color: palette.textSecondary }]}>
+            {/* Line 2: Full-width Billing Period & Minimum Due */}
+            <View style={styles.heroSubRow}>
+              <View style={styles.heroPeriodWrap}>
+                <MaterialCommunityIcons
+                  name="calendar-range"
+                  size={13}
+                  color={palette.textSecondary}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.heroPeriodText, { color: palette.textSecondary }]}
+                >
                   {periodRangeText}
                 </Text>
               </View>
+
+              {preview.minimumDue > 0 && (
+                <Text
+                  numberOfLines={1}
+                  style={[styles.heroSubValue, { color: palette.textPrimary }]}
+                >
+                  Min Due {formatCurrency(preview.minimumDue)}
+                </Text>
+              )}
             </View>
 
             {/* 2x2 Breakdown Grid — full space for every label & amount */}
@@ -530,62 +566,55 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
             </View>
           </View>
 
-          {/* 2. BILLING DATES CARD (Full width per column — zero label truncation) */}
+          {/* 2. BILLING DATES CARD (Two full-width rows: Statement Date & Due Date) */}
           <View
             style={[
               styles.groupedCard,
               {
                 backgroundColor: palette.cardBg,
                 borderColor: palette.cardBorder,
-                marginBottom: layout.sectionSpacing,
+                marginBottom: layout.distributeCards ? 0 : layout.sectionSpacing,
               },
               !isDarkMode && styles.cardShadowLight,
             ]}
           >
-            <View style={styles.splitRow}>
-              {dateFields.map((df, idx) => {
-                const formatted = formatStatementDateLabel(df.value);
-                return (
-                  <React.Fragment key={df.key}>
-                    {idx > 0 && (
-                      <View style={[styles.verticalDivider, { backgroundColor: palette.divider }]} />
-                    )}
-                    <TouchableOpacity
-                      activeOpacity={0.75}
-                      disabled={saving}
-                      onPress={() => openDatePicker(df.key)}
-                      style={[styles.splitDateCell, { paddingVertical: layout.rowPadVertical }]}
-                    >
-                      <View style={styles.dateTopRow}>
-                        <Text
-                          numberOfLines={1}
-                          adjustsFontSizeToFit
-                          minimumFontScale={0.85}
-                          style={[styles.fieldLabel, { color: palette.textSecondary, marginBottom: 0 }]}
-                        >
-                          {df.label}
-                        </Text>
-                        <MaterialCommunityIcons name="pencil-outline" size={14} color={accentReadable} />
-                      </View>
-                      <View style={styles.dateValueRow}>
-                        <MaterialCommunityIcons name={df.icon} size={17} color={accentReadable} />
-                        <Text
-                          numberOfLines={1}
-                          adjustsFontSizeToFit
-                          minimumFontScale={0.85}
-                          style={[
-                            styles.dateValueText,
-                            { color: formatted ? palette.textPrimary : palette.textMuted },
-                          ]}
-                        >
-                          {formatted || 'Select Date'}
-                        </Text>
-                      </View>
-                    </TouchableOpacity>
-                  </React.Fragment>
-                );
-              })}
-            </View>
+            {dateFields.map((df, idx) => {
+              const formatted = formatStatementDateLabel(df.value);
+              return (
+                <React.Fragment key={df.key}>
+                  {idx > 0 && (
+                    <View style={[styles.fullDivider, { backgroundColor: palette.divider }]} />
+                  )}
+                  <TouchableOpacity
+                    activeOpacity={0.75}
+                    disabled={saving}
+                    onPress={() => openDatePicker(df.key)}
+                    style={[styles.singleRowPad, { paddingVertical: layout.rowPadVertical }]}
+                  >
+                    <View style={[styles.rowAvatar, avatarDim, { backgroundColor: accentSoftBg }]}>
+                      <MaterialCommunityIcons name={df.icon} size={18} color={accentReadable} />
+                    </View>
+
+                    <View style={styles.rowContent}>
+                      <Text style={[styles.fieldLabel, { color: palette.textSecondary }]}>
+                        {df.label}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.dateValueText,
+                          { color: formatted ? palette.textPrimary : palette.textMuted },
+                        ]}
+                      >
+                        {formatted || 'Select Date'}
+                      </Text>
+                    </View>
+
+                    <MaterialCommunityIcons name="pencil-outline" size={17} color={accentReadable} />
+                  </TouchableOpacity>
+                </React.Fragment>
+              );
+            })}
           </View>
 
           {/* 3. STATEMENT ADJUSTMENTS CARD */}
@@ -931,32 +960,36 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: 0.4,
   },
-  heroAmountRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    justifyContent: 'space-between',
-    gap: 10,
-    marginBottom: 10,
+  heroAmountLine: {
+    marginBottom: 4,
   },
   heroBalanceText: {
     fontWeight: '900',
     fontVariant: ['tabular-nums'],
-    flexShrink: 1,
   },
-  heroMetaRight: {
-    alignItems: 'flex-end',
-    flexShrink: 1,
+  heroSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 10,
+  },
+  heroPeriodWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flex: 1,
     minWidth: 0,
   },
   heroSubValue: {
     fontSize: 11.5,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
+    flexShrink: 0,
   },
   heroPeriodText: {
-    fontSize: 11,
+    fontSize: 11.5,
     fontWeight: '600',
-    marginTop: 2,
   },
   overviewCard: {
     borderRadius: 13,
@@ -1056,22 +1089,9 @@ const styles = StyleSheet.create({
     padding: 0,
     margin: 0,
   },
-  dateTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 6,
-    marginBottom: 5,
-  },
-  dateValueRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-  },
   dateValueText: {
-    fontSize: 15,
+    fontSize: 15.5,
     fontWeight: '700',
-    flexShrink: 1,
   },
   tabularNum: {
     fontVariant: ['tabular-nums'],
@@ -1084,11 +1104,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'stretch',
     paddingHorizontal: 14,
-  },
-  splitDateCell: {
-    flex: 1,
-    justifyContent: 'center',
-    minWidth: 0,
   },
   splitCell: {
     flex: 1,
