@@ -117,4 +117,29 @@ const safeFallback = computeActionGridLayout(0, 6);
 assert(safeFallback.tileWidth > 0 && Number.isFinite(safeFallback.tileWidth));
 assert(safeFallback.columns >= 2);
 
+// 3. Remove-from-loan CommonBottomSheetModal warning confirmation contracts
+const babel = require('@babel/core');
+const compiled = babel.transformSync(detailsContent, {
+  presets: ['babel-preset-expo'],
+  filename: detailsScreenPath,
+});
+assert(compiled && compiled.code, 'LoanDetailsScreen.js must compile cleanly with Babel');
+assert(
+  detailsContent.includes('CommonBottomSheetModal') &&
+    detailsContent.includes('<CommonBottomSheetModal'),
+  'LoanDetailsScreen must use CommonBottomSheetModal for Remove from loan warning'
+);
+assert(
+  detailsContent.includes('unlinkConfirmTx') &&
+    detailsContent.includes('handleConfirmUnlink') &&
+    detailsContent.includes('type="warning"') &&
+    detailsContent.includes('icon="link-variant-off"') &&
+    detailsContent.includes('Remove from Loan?') &&
+    detailsContent.includes('confirmLabel="Remove from Loan"') &&
+    detailsContent.includes('cancelLabel="Keep Linked"') &&
+    detailsContent.includes('Balance Recalculated') &&
+    detailsContent.includes('Transaction Kept'),
+  'Remove from loan must open warning CommonBottomSheetModal with loan unlink notice & actions'
+);
+
 console.log('✓ All LoanDetails Responsive Actions & UI Tests Passed Successfully!');

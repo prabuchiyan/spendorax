@@ -18,6 +18,7 @@ import calc from "../services/loanCalculations";
 import { useTheme } from "../context/ThemeContext";
 import { useLoans } from "../redux/hooks";
 import CurrencyText from "../components/CurrencyText";
+import CommonBottomSheetModal from "../components/CommonBottomSheetModal";
 import {
   computeActionGridLayout,
   getLoanActionsConfig,
@@ -94,6 +95,7 @@ export default function LoanDetailsScreen({ route, navigation }) {
   const [snackbarMsg, setSnackbarMsg] = useState("");
   const [expandedActivityId, setExpandedActivityId] = useState(null);
   const [unlinkingTxId, setUnlinkingTxId] = useState(null);
+  const [unlinkConfirmTx, setUnlinkConfirmTx] = useState(null);
 
   useEffect(() => {
     (async () => {
@@ -203,6 +205,32 @@ export default function LoanDetailsScreen({ route, navigation }) {
       setLocalLoan(l);
     } catch (error) {
       console.error("Failed to refresh loan:", error);
+    }
+  }
+
+  async function handleConfirmUnlink() {
+    const targetTx = unlinkConfirmTx?.tx;
+    if (!targetTx || unlinkingTxId) return;
+
+    setUnlinkingTxId(targetTx.id);
+    try {
+      await unlinkTransactionFromLoan(targetTx.id);
+      await loadLinkedTransactions();
+      await refresh();
+
+      if (expandedActivityId === targetTx.id) {
+        setExpandedActivityId(null);
+      }
+
+      setUnlinkConfirmTx(null);
+      setSnackbarMsg("Transaction removed from this loan.");
+    } catch (e) {
+      console.error(e);
+      setUnlinkConfirmTx(null);
+      setSnackbarMsg(e?.message || "Unable to remove this transaction.");
+    } finally {
+      setUnlinkingTxId(null);
+      setSnackbarVisible(true);
     }
   }
 
@@ -1220,35 +1248,17 @@ export default function LoanDetailsScreen({ route, navigation }) {
 
                         <TouchableOpacity
                           activeOpacity={0.8}
-                          disabled={unlinkingTxId === tx.id}
-                          onPress={async (event) => {
+                          disabled={Boolean(unlinkingTxId)}
+                          onPress={(event) => {
                             event.stopPropagation?.();
-                            setUnlinkingTxId(tx.id);
-                            try {
-                              await unlinkTransactionFromLoan(tx.id);
-
-                              await loadLinkedTransactions();
-                              await refresh();
-
-                              if (expandedActivityId === tx.id) {
-                                setExpandedActivityId(null);
-                              }
-
-                              setSnackbarMsg(
-                                "Transaction removed from this loan.",
-                              );
-                            } catch (e) {
-                              console.error(e);
-
-                              setSnackbarMsg(
-                                e?.message ||
-                                "Unable to remove this transaction.",
-                              );
-                            } finally {
-                              setUnlinkingTxId(null);
-                            }
-
-                            setSnackbarVisible(true);
+                            setUnlinkConfirmTx({
+                              tx,
+                              amount,
+                              activityTitle,
+                              formattedDate,
+                              isTopUp,
+                              isExpense,
+                            });
                           }}
                           style={[
                             styles.unlinkButton,
@@ -1301,6 +1311,85 @@ export default function LoanDetailsScreen({ route, navigation }) {
       >
         {snackbarMsg}
       </Snackbar>
+
+      <CommonBottomSheetModal
+        visible={Boolean(unlinkConfirmTx)}
+        type="warning"
+        icon="link-variant-off"
+        title="Remove from Loan?"
+        subtitle={`Are you sure you want to remove "${
+          unlinkConfirmTx?.tx?.notes ||
+          unlinkConfirmTx?.activityTitle ||
+          "this transaction"
+        }" from "${loan.loan_name || "this loan"}"?`}
+        confirmLabel="Remove from Loan"
+        cancelLabel="Keep Linked"
+        confirmIcon="link-variant-off"
+        loading={Boolean(unlinkingTxId)}
+        warningTitle="Unlinking Notice"
+        itemPreview={
+          unlinkConfirmTx ? (
+            <View
+              style={[
+                styles.unlinkPreviewCard,
+                {
+                  backgroundColor: theme.cardBgSecondary,
+                  borderColor: theme.border,
+                },
+              ]}
+            >
+              <View style={styles.unlinkPreviewLeft}>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.unlinkPreviewTitle, { color: theme.textPrimary }]}
+                >
+                  {unlinkConfirmTx.activityTitle}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.unlinkPreviewMeta, { color: theme.textSecondary }]}
+                >
+                  {unlinkConfirmTx.formattedDate}
+                </Text>
+              </View>
+              <CurrencyText
+                amount={unlinkConfirmTx.amount}
+                numberOfLines={1}
+                style={[
+                  styles.unlinkPreviewAmount,
+                  {
+                    color: unlinkConfirmTx.isExpense
+                      ? "#DC2626"
+                      : unlinkConfirmTx.isTopUp
+                        ? "#7C3AED"
+                        : "#16A34A",
+                  },
+                ]}
+              />
+            </View>
+          ) : null
+        }
+        warnings={[
+          {
+            title: "Loan Link Removed",
+            text: unlinkConfirmTx?.isTopUp
+              ? "This top-up entry will no longer count toward the loan principal."
+              : "This payment will be disconnected from the loan's repayment history.",
+          },
+          {
+            title: "Balance Recalculated",
+            text: "Outstanding balance, principal/interest breakup, and remaining EMIs will recalculate automatically.",
+          },
+          {
+            title: "Transaction Kept",
+            text: "The transaction itself remains intact in your account records and reports.",
+          },
+        ]}
+        onCancel={() => {
+          if (!unlinkingTxId) setUnlinkConfirmTx(null);
+        }}
+        onConfirm={handleConfirmUnlink}
+      />
     </ScrollView>
   );
 }
@@ -1878,5 +1967,33 @@ const styles = StyleSheet.create({
     color: "#DC2626",
     fontSize: 11,
     fontWeight: "800",
+  },
+  unlinkPreviewCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    borderRadius: 14,
+    borderWidth: 1,
+  },
+  unlinkPreviewLeft: {
+    flex: 1,
+    minWidth: 0,
+  },
+  unlinkPreviewTitle: {
+    fontSize: 13.5,
+    fontWeight: "700",
+  },
+  unlinkPreviewMeta: {
+    fontSize: 11.5,
+    fontWeight: "500",
+    marginTop: 2,
+  },
+  unlinkPreviewAmount: {
+    fontSize: 14.5,
+    fontWeight: "800",
+    fontVariant: ["tabular-nums"],
   },
 });
