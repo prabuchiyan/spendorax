@@ -1,6 +1,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const babel = require('@babel/core');
 
 console.log('Testing BillsScreen, BillSummaryBar, BillCard & BillCalendarView Redesign...');
 
@@ -52,5 +53,24 @@ assert(screenContent.includes("navigate('BillDetail'"), 'BillsScreen must preser
 // 4. Calendar Dark Mode support & valid status dot detection
 assert(calContent.includes('useTheme()') && calContent.includes('isDarkMode'), 'BillCalendarView must adapt cleanly to Light and Dark themes');
 assert(!calContent.includes('.key ==='), 'Calendar must not read nonexistent .key field from getBillDisplayStatus');
+
+// 5. Initial PageLoader, skeleton state & non-empty-flash contracts
+const compiledScreen = babel.transformSync(screenContent, {
+  presets: ['babel-preset-expo'],
+  filename: screenPath,
+});
+assert(compiledScreen && compiledScreen.code, 'BillsScreen.js must compile cleanly with Babel');
+assert(
+  screenContent.includes('usePageLoader') &&
+    screenContent.includes('<PageLoader') &&
+    screenContent.includes('initialLoading'),
+  'BillsScreen must integrate app PageLoader and initialLoading state before first fetch completes'
+);
+assert(
+  screenContent.includes('hasLoadedOnceRef') &&
+    screenContent.includes('!initialLoading') &&
+    screenContent.includes('RefreshControl'),
+  'BillsScreen must suppress premature empty-state flash during initial load and support pull-to-refresh'
+);
 
 console.log('✓ All BillsScreen Redesign tests passed successfully!');

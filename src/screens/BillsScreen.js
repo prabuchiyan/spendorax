@@ -1,5 +1,6 @@
 import React, { useCallback, useMemo, useState, useRef } from 'react';
 import {
+  ActivityIndicator,
   View,
   Text,
   FlatList,
@@ -7,6 +8,7 @@ import {
   TouchableOpacity,
   TextInput,
   ScrollView,
+  RefreshControl,
   Alert,
   StyleSheet,
   InteractionManager,
@@ -42,7 +44,9 @@ import DeleteBillModal from '../components/DeleteBillModal';
 import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 import ContextualFAB from '../components/ContextualFAB';
 import CurrencyText from '../components/CurrencyText';
+import PageLoader from '../components/PageLoader';
 import { useTheme } from '../context/ThemeContext';
+import { usePageLoader } from '../context/PageLoaderContext';
 import { getSources } from '../services/sources';
 import { payCreditCardBill, resolveCreditCardForBill } from '../services/creditCards';
 import { setBillsSummary } from '../redux/slices/billSlice';
@@ -76,11 +80,18 @@ function isCreditCardBill(bill) {
 export default function BillsScreen({ navigation }) {
   const dispatch = useAppDispatch();
   const { isDarkMode, theme } = useTheme();
+  const {
+    visible: loaderVisible,
+    show: showPageLoader,
+    hide: hidePageLoader,
+  } = usePageLoader();
 
   const reduxSummary = useBillsSummary();
   const categoriesMap = useCategoriesMap();
   const summary = reduxSummary || {};
 
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [items, setItems] = useState([]);
   const [preferredOccurrences, setPreferredOccurrences] = useState({});
   const [categories, setCategories] = useState([]);
@@ -113,6 +124,23 @@ export default function BillsScreen({ navigation }) {
   const [linkTarget, setLinkTarget] = useState(null);
 
   const scrollRef = useRef(null);
+  const hasLoadedOnceRef = useRef(false);
+  const loaderShownRef = useRef(false);
+  const loadSeqRef = useRef(0);
+
+  const startLoader = useCallback(() => {
+    if (!loaderShownRef.current) {
+      loaderShownRef.current = true;
+      showPageLoader();
+    }
+  }, [showPageLoader]);
+
+  const stopLoader = useCallback(() => {
+    if (loaderShownRef.current) {
+      loaderShownRef.current = false;
+      hidePageLoader();
+    }
+  }, [hidePageLoader]);
 
   const palette = useMemo(() => {
     const primary = theme?.primary || '#4B7CF3';
@@ -183,82 +211,111 @@ export default function BillsScreen({ navigation }) {
     };
   }, [isDarkMode, theme]);
 
-  const load = useCallback(async () => {
-    try {
-      const [rows, sum, cats, sources] = await Promise.all([
-        getBillsForCurrentMonth({
-          status: statusFilter === 'all' ? null : statusFilter,
-          category_id: categoryFilter,
-          sortBy,
-          sortDir: sortBy === 'amount' ? 'desc' : 'asc',
-        }),
-        getBillsSummary(),
-        getCategories(true),
-        getSources(true),
-      ]);
-
-      setItems(rows || []);
-      const preferredMap = {};
-      const templateIdsToFetch = Array.from(
-        new Set(
-          (rows || [])
-            .filter(
-              (bill) =>
-                (bill.is_recurring || bill._isRecurringSeries) &&
-                !bill._isCreditCardStatement
-            )
-            .map((bill) => bill._templateId || bill.parent_bill_id || bill.id)
-        )
-      );
-
-      if (templateIdsToFetch.length > 0) {
-        try {
-          const seriesMap = await getBillSeriesMultiple(templateIdsToFetch);
-          (rows || []).forEach((bill) => {
-            if (!bill.is_recurring && !bill._isRecurringSeries) return;
-            if (bill._isCreditCardStatement) return;
-
-            const templateId = bill._templateId || bill.parent_bill_id || bill.id;
-            if (seriesMap[templateId]) {
-              preferredMap[String(templateId)] = getPreferredBillOccurrence(
-                bill,
-                seriesMap[templateId]
-              );
-            }
-          });
-        } catch (e) {
-          console.warn('Preferred bill occurrence batch error:', e);
-        }
+  const load = useCallback(
+    async ({ showFullLoader = false } = {}) => {
+      const reqSeq = ++loadSeqRef.current;
+      if (showFullLoader) {
+        startLoader();
+      } else {
+        setIsRefreshing(true);
       }
 
-      setPreferredOccurrences(preferredMap);
-      dispatch(setBillsSummary(sum));
+      try {
+        const [rows, sum, cats, sources] = await Promise.all([
+          getBillsForCurrentMonth({
+            status: statusFilter === 'all' ? null : statusFilter,
+            category_id: categoryFilter,
+            sortBy,
+            sortDir: sortBy === 'amount' ? 'desc' : 'asc',
+          }),
+          getBillsSummary(),
+          getCategories(true),
+          getSources(true),
+        ]);
 
-      const safeCats = Array.isArray(cats) ? cats : [];
-      setCategories(safeCats.filter((c) => c.type === 'expense'));
-      const cmap = {};
-      safeCats.forEach((c) => {
-        cmap[c.id] = c;
-      });
-      dispatch(setCategoriesMap(cmap));
-      setPaymentSources(sources || []);
-    } catch (e) {
-      console.warn('BillsScreen load error:', e);
-    }
-  }, [dispatch, statusFilter, categoryFilter, sortBy]);
+        const preferredMap = {};
+        const templateIdsToFetch = Array.from(
+          new Set(
+            (rows || [])
+              .filter(
+                (bill) =>
+                  (bill.is_recurring || bill._isRecurringSeries) &&
+                  !bill._isCreditCardStatement
+              )
+              .map((bill) => bill._templateId || bill.parent_bill_id || bill.id)
+          )
+        );
+
+        if (templateIdsToFetch.length > 0) {
+          try {
+            const seriesMap = await getBillSeriesMultiple(templateIdsToFetch);
+            (rows || []).forEach((bill) => {
+              if (!bill.is_recurring && !bill._isRecurringSeries) return;
+              if (bill._isCreditCardStatement) return;
+
+              const templateId = bill._templateId || bill.parent_bill_id || bill.id;
+              if (seriesMap[templateId]) {
+                preferredMap[String(templateId)] = getPreferredBillOccurrence(
+                  bill,
+                  seriesMap[templateId]
+                );
+              }
+            });
+          } catch (e) {
+            console.warn('Preferred bill occurrence batch error:', e);
+          }
+        }
+
+        if (reqSeq !== loadSeqRef.current) return;
+
+        const safeCats = Array.isArray(cats) ? cats : [];
+        const cmap = {};
+        safeCats.forEach((c) => {
+          cmap[c.id] = c;
+        });
+
+        setItems(rows || []);
+        setPreferredOccurrences(preferredMap);
+        dispatch(setBillsSummary(sum));
+        setCategories(safeCats.filter((c) => c.type === 'expense'));
+        dispatch(setCategoriesMap(cmap));
+        setPaymentSources(sources || []);
+      } catch (e) {
+        console.warn('BillsScreen load error:', e);
+      } finally {
+        if (reqSeq === loadSeqRef.current) {
+          hasLoadedOnceRef.current = true;
+          setInitialLoading(false);
+          setIsRefreshing(false);
+        }
+        stopLoader();
+      }
+    },
+    [dispatch, statusFilter, categoryFilter, sortBy, startLoader, stopLoader]
+  );
 
   useFocusEffect(
     useCallback(() => {
       let active = true;
-      InteractionManager.runAfterInteractions(() => {
+      const isFirstLoad = !hasLoadedOnceRef.current;
+
+      if (isFirstLoad) {
+        setInitialLoading(true);
+        startLoader();
+      }
+
+      const task = InteractionManager.runAfterInteractions(() => {
         if (active) {
-          load();
+          load({ showFullLoader: isFirstLoad });
         }
       });
+
       return () => {
         active = false;
+        task?.cancel?.();
+        stopLoader();
       };
-    }, [load])
+    }, [load, startLoader, stopLoader])
   );
 
   const filteredItems = useMemo(() => {
@@ -729,13 +786,43 @@ export default function BillsScreen({ navigation }) {
 
       {/* Hero Summary Card */}
       <View style={styles.summaryWrapper}>
-        <BillSummaryBar
-          summary={summary}
-          monthLabel={monthLabel}
-          activeStatusFilter={statusFilter}
-          onFilterPress={setStatusFilter}
-          isDarkMode={isDarkMode}
-        />
+        {initialLoading &&
+        items.length === 0 &&
+        !(
+          Number(summary?.totalThisMonth) > 0 ||
+          Number(summary?.overdueCount) > 0 ||
+          Number(summary?.paidCount) > 0
+        ) ? (
+          <View
+            style={[
+              styles.summarySkeletonCard,
+              {
+                backgroundColor: palette.cardBg,
+                borderColor: palette.cardBorder,
+              },
+            ]}
+          >
+            <View
+              style={[styles.skeletonSummaryTop, { backgroundColor: palette.surfaceSubtle }]}
+            />
+            <View style={styles.skeletonSummaryRow}>
+              <View
+                style={[styles.skeletonSummaryTile, { backgroundColor: palette.surfaceSubtle }]}
+              />
+              <View
+                style={[styles.skeletonSummaryTile, { backgroundColor: palette.surfaceSubtle }]}
+              />
+            </View>
+          </View>
+        ) : (
+          <BillSummaryBar
+            summary={summary}
+            monthLabel={monthLabel}
+            activeStatusFilter={statusFilter}
+            onFilterPress={setStatusFilter}
+            isDarkMode={isDarkMode}
+          />
+        )}
       </View>
 
       {/* Overdue Attention Banner (shown when overdue > 0 and not already filtered to overdue) */}
@@ -936,10 +1023,79 @@ export default function BillsScreen({ navigation }) {
         contentContainerStyle={styles.scrollContent}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing && !initialLoading}
+            onRefresh={() => load()}
+            tintColor={palette.primary}
+            colors={[palette.primary]}
+          />
+        }
       >
         {listHeader}
 
-        {viewMode === 'list' && groupedSections.length === 0 && (
+        {viewMode === 'list' && isRefreshing && !initialLoading && (
+          <View style={styles.inlineSyncBar}>
+            <ActivityIndicator size="small" color={palette.primary} />
+            <Text style={[styles.inlineSyncText, { color: palette.textSecondary }]}>
+              Updating bills...
+            </Text>
+          </View>
+        )}
+
+        {viewMode === 'list' && initialLoading && groupedSections.length === 0 && (
+          <View style={styles.skeletonListWrap}>
+            <View
+              style={[
+                styles.loadingBannerCard,
+                {
+                  backgroundColor: palette.cardBg,
+                  borderColor: palette.cardBorder,
+                },
+              ]}
+            >
+              <ActivityIndicator size="small" color={palette.primary} />
+              <Text style={[styles.loadingBannerText, { color: palette.textSecondary }]}>
+                Loading your bills & statement schedule...
+              </Text>
+            </View>
+            {[0, 1, 2].map((skeletonIdx) => (
+              <View
+                key={`bill-skeleton-${skeletonIdx}`}
+                style={[
+                  styles.skeletonBillCard,
+                  {
+                    backgroundColor: palette.cardBg,
+                    borderColor: palette.cardBorder,
+                  },
+                ]}
+              >
+                <View
+                  style={[styles.skeletonAvatar, { backgroundColor: palette.surfaceSubtle }]}
+                />
+                <View style={styles.skeletonContent}>
+                  <View
+                    style={[
+                      styles.skeletonBarPrimary,
+                      { backgroundColor: palette.surfaceSubtle },
+                    ]}
+                  />
+                  <View
+                    style={[
+                      styles.skeletonBarSecondary,
+                      { backgroundColor: palette.surfaceSubtle },
+                    ]}
+                  />
+                </View>
+                <View
+                  style={[styles.skeletonAmountBar, { backgroundColor: palette.surfaceSubtle }]}
+                />
+              </View>
+            ))}
+          </View>
+        )}
+
+        {viewMode === 'list' && !initialLoading && groupedSections.length === 0 && (
           <View
             style={[
               styles.emptyStateCard,
@@ -1757,6 +1913,8 @@ export default function BillsScreen({ navigation }) {
           }
         }}
       />
+
+      <PageLoader visible={loaderVisible} />
     </View>
   );
 }
@@ -2230,5 +2388,88 @@ const styles = StyleSheet.create({
   resetFilterText: {
     fontSize: 12.5,
     fontWeight: '800',
+  },
+  inlineSyncBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingVertical: 6,
+    marginBottom: 4,
+  },
+  inlineSyncText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  skeletonListWrap: {
+    gap: 10,
+    marginTop: 6,
+  },
+  loadingBannerCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+  },
+  loadingBannerText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    flex: 1,
+  },
+  skeletonBillCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    borderRadius: 18,
+    borderWidth: 1,
+    paddingHorizontal: 14,
+    paddingVertical: 16,
+  },
+  skeletonAvatar: {
+    width: 44,
+    height: 44,
+    borderRadius: 13,
+  },
+  skeletonContent: {
+    flex: 1,
+    gap: 8,
+  },
+  skeletonBarPrimary: {
+    height: 14,
+    width: '68%',
+    borderRadius: 7,
+  },
+  skeletonBarSecondary: {
+    height: 11,
+    width: '44%',
+    borderRadius: 6,
+  },
+  skeletonAmountBar: {
+    height: 16,
+    width: 64,
+    borderRadius: 8,
+  },
+  summarySkeletonCard: {
+    borderRadius: 20,
+    borderWidth: 1,
+    padding: 16,
+    gap: 12,
+  },
+  skeletonSummaryTop: {
+    height: 22,
+    width: '52%',
+    borderRadius: 8,
+  },
+  skeletonSummaryRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  skeletonSummaryTile: {
+    flex: 1,
+    height: 54,
+    borderRadius: 12,
   },
 });
