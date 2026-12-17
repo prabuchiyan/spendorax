@@ -112,6 +112,7 @@ function createCreditCardHarness() {
     if (r === './bills') return billsMod;
     if (r === './events') return eventsMod;
     if (r === './billUtils') return billUtilsMod;
+    if (r === './creditCardScheduler') return { async runCreditCardStatementScheduler() {} };
     if (r === './notificationService') return notificationStub;
     if (r.startsWith('@babel/runtime')) return require(r);
     throw new Error(`Unexpected require in creditCards.js: ${r}`);

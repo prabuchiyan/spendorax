@@ -119,7 +119,15 @@ export async function healBogusStatementRefunds(options = {}) {
 
 import { executeSql } from "../database/db";
 
-import { BILL_STATUS } from "./billUtils";
+import {
+  BILL_STATUS,
+  addDaysToDateKey,
+  getDateRangeOverlapDays,
+  matchStatementsToCycles,
+  normalizeDateKey,
+  resolveEffectiveStatementBounds,
+  sortStatementsChronologically,
+} from "./billUtils";
 import { emit } from "./events";
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -362,20 +370,44 @@ async function processCard(card, allTransactions, allStatements, allBills, state
 
   if (cardTxs.length === 0) return [];
 
-  let firstTxDateStr = null;
-  for (let i = 0; i < cardTxs.length; i++) {
-    const dStr = String(cardTxs[i].date || "").slice(0, 10);
-    if (dStr && (!firstTxDateStr || dStr < firstTxDateStr)) {
-      firstTxDateStr = dStr;
-    }
-  }
+  const firstTxDateStr = cardTxs.reduce((earliest, t) => {
+    const dStr = getTxDateString(t.date);
+    if (!dStr) return earliest;
+    return !earliest || dStr < earliest ? dStr : earliest;
+  }, null);
   if (!firstTxDateStr) return cardTxs;
 
-  const fromDate = new Date(firstTxDateStr);
-  const cycles = getAllCycles(statementDay, fromDate, today);
+  const cardStatements = allStatements.filter(
+    (s) => Number(s.card_id) === Number(card.id)
+  );
+  const earliestStmtDate = cardStatements.reduce((earliest, s) => {
+    const startKey = normalizeDateKey(s.statement_start);
+    const dateKey = normalizeDateKey(s.statement_date);
+    const cand = startKey && dateKey ? (startKey < dateKey ? startKey : dateKey) : (startKey || dateKey);
+    if (!cand) return earliest;
+    return !earliest || cand < earliest ? cand : earliest;
+  }, null);
 
-  for (const cycle of cycles) {
-    await processCycle(
+  const startDateStr =
+    firstTxDateStr && earliestStmtDate
+      ? (firstTxDateStr < earliestStmtDate ? firstTxDateStr : earliestStmtDate)
+      : (firstTxDateStr || earliestStmtDate);
+  if (!startDateStr) return cardTxs;
+
+  const [fy, fm, fd] = startDateStr.split("-").map(Number);
+  const fromDate = new Date(fy, fm - 1, fd);
+  const cycles = getAllCycles(statementDay, fromDate, today);
+  const matchedByCycleIdx = matchStatementsToCycles(cardStatements, cycles);
+
+  let prevCycleEffectiveEnd = null;
+  for (let i = 0; i < cycles.length; i++) {
+    const cycle = cycles[i];
+    const matchedStatement = matchedByCycleIdx.get(i) || null;
+    const chainedCycleStart = prevCycleEffectiveEnd
+      ? addDaysToDateKey(prevCycleEffectiveEnd, 1)
+      : null;
+
+    const cycleStatement = await processCycle(
       card,
       cycle,
       cardTxs,
@@ -383,8 +415,12 @@ async function processCard(card, allTransactions, allStatements, allBills, state
       allBills,
       todayStr,
       template,
-      stateTracker
+      stateTracker,
+      { matchedStatement, chainedCycleStart }
     );
+    prevCycleEffectiveEnd = cycleStatement
+      ? normalizeDateKey(cycleStatement.statement_end)
+      : null;
   }
 
   return cardTxs;
@@ -398,17 +434,32 @@ async function processCycle(
   allBills,
   todayStr,
   template,
-  stateTracker = null) {
+  stateTracker = null,
+  options = {}) {
   const { statementDateStr, cycleStart, cycleEnd } = cycle;
+  const { matchedStatement = null, chainedCycleStart = null } = options;
 
   // ── Check existing statement for this cycle ───────────────────────────────
-  const existingStatement = allStatements.find(
-    (s) =>
-      Number(s.card_id) === Number(card.id) &&
-      String(s.statement_date || "").slice(0, 10) === statementDateStr
-  );
+  const existingStatement =
+    matchedStatement ||
+    allStatements.find(
+      (s) =>
+        Number(s.card_id) === Number(card.id) &&
+        normalizeDateKey(s.statement_date) === statementDateStr
+    );
 
   if (existingStatement) {
+    const { effectiveStart, effectiveEnd } = resolveEffectiveStatementBounds({
+      statement: existingStatement,
+      nominalStart: cycleStart,
+      nominalEnd: cycleEnd,
+      chainedCycleStart,
+    });
+    const effectiveStmtDateStr =
+      normalizeDateKey(existingStatement.statement_date) || statementDateStr;
+    const effectiveDueDateStr =
+      normalizeDateKey(existingStatement.due_date) || "";
+
     // Bill currently linked to this statement
     const linkedBill = allBills.find(
       (b) => Number(b.id) === Number(existingStatement.bill_id)
@@ -423,26 +474,26 @@ async function processCycle(
 
     if (isLinkedBillPaid) {
       // Paid statement → never modify financial amounts
-      // But ensure statement cycle dates and purchases match the cycle
+      // Preserve manually edited cycle dates; recalculate purchases over effective range
       const { purchases: paidPurchases } = calcCycleAmounts(
         cardTxs,
-        cycleStart,
-        cycleEnd
+        effectiveStart,
+        effectiveEnd
       );
       if (
-        existingStatement.statement_start !== cycleStart ||
-        existingStatement.statement_end !== cycleEnd ||
+        existingStatement.statement_start !== effectiveStart ||
+        existingStatement.statement_end !== effectiveEnd ||
         Number(existingStatement.purchases || 0) !== paidPurchases
       ) {
         await executeSql(
           `UPDATE credit_card_statements SET statement_start = ?, statement_end = ?, purchases = ? WHERE id = ?`,
-          [cycleStart, cycleEnd, paidPurchases, existingStatement.id]
+          [effectiveStart, effectiveEnd, paidPurchases, existingStatement.id]
         );
-        existingStatement.statement_start = cycleStart;
-        existingStatement.statement_end = cycleEnd;
+        existingStatement.statement_start = effectiveStart;
+        existingStatement.statement_end = effectiveEnd;
         existingStatement.purchases = paidPurchases;
       }
-      return;
+      return existingStatement;
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -459,6 +510,7 @@ async function processCycle(
     // associate the statement with that paid bill.
     // ─────────────────────────────────────────────────────────────
     if (linkedBill?.parent_bill_id) {
+      const targetDueKey = effectiveDueDateStr || String(linkedBill.due_date || "").slice(0, 10);
       const paidSiblingBill = allBills.find(
         (b) =>
           Number(b.parent_bill_id) === Number(linkedBill.parent_bill_id) &&
@@ -466,8 +518,9 @@ async function processCycle(
           !b.deleted_at && (
             b.status === BILL_STATUS.PAID || b.is_paid === 1) &&
           (
+            String(b.notes || "").includes(`Statement ${effectiveStmtDateStr}`) ||
             String(b.notes || "").includes(`Statement ${statementDateStr}`) ||
-            String(b.due_date || "").slice(0, 10) === String(linkedBill.due_date || "").slice(0, 10)
+            (targetDueKey && String(b.due_date || "").slice(0, 10) === targetDueKey)
           )
       );
 
@@ -513,7 +566,7 @@ async function processCycle(
           paidSiblingBill.id
         );
 
-        return;
+        return existingStatement;
       }
     }
 
@@ -523,7 +576,12 @@ async function processCycle(
     // ─────────────────────────────────────────────────────────────
 
     // Find previous statement to determine opening balance
-    const pastStatements = allStatements.filter((s) => Number(s.card_id) === Number(card.id) && s.statement_end < cycleStart);
+    const pastStatements = allStatements.filter(
+      (s) =>
+        Number(s.card_id) === Number(card.id) &&
+        Number(s.id) !== Number(existingStatement.id) &&
+        normalizeDateKey(s.statement_end) < effectiveStart
+    );
     pastStatements.sort((a, b) => String(b.statement_end || '').localeCompare(String(a.statement_end || '')));
     const previousStatement = pastStatements[0];
 
@@ -562,8 +620,8 @@ async function processCycle(
 
     const { purchases, payments: inCyclePayments, refunds: inCycleRefunds } = calcCycleAmounts(
       cardTxs,
-      cycleStart,
-      cycleEnd
+      effectiveStart,
+      effectiveEnd
     );
 
     const openingBalance = Number(existingStatement.is_generated) === 0 && existingStatement.opening_balance != null
@@ -584,12 +642,12 @@ async function processCycle(
 
     if (closingBalance <= 0) {
       // Balance dropped to zero → remove statement + bill
-      await softDeleteStatement(existingStatement);
+      await softDeleteStatement(existingStatement, allStatements);
       if (stateTracker) {
         stateTracker.anyBillChanged = true;
         stateTracker.statementBillsChanged = true;
       }
-      return;
+      return null;
     }
 
     const updated = await updateExistingStatement(
@@ -599,8 +657,8 @@ async function processCycle(
       statementRefunds,
       openingBalance,
       card,
-      cycleStart,
-      cycleEnd,
+      effectiveStart,
+      effectiveEnd,
       statementFees,
       statementInterest,
       linkedBill
@@ -612,8 +670,8 @@ async function processCycle(
       }
     }
 
-    existingStatement.statement_start = cycleStart;
-    existingStatement.statement_end = cycleEnd;
+    existingStatement.statement_start = effectiveStart;
+    existingStatement.statement_end = effectiveEnd;
     existingStatement.opening_balance = openingBalance;
     existingStatement.purchases = purchases;
     existingStatement.fees = statementFees;
@@ -621,28 +679,47 @@ async function processCycle(
     existingStatement.refunds = statementRefunds;
     existingStatement.closing_balance = closingBalance;
 
-    return;
+    return existingStatement;
+  }
+
+  const effectiveStart = chainedCycleStart || cycleStart;
+  const effectiveEnd = cycleEnd;
+  if (!effectiveStart || !effectiveEnd || effectiveStart > effectiveEnd) {
+    return null;
+  }
+
+  // Prevent creating duplicate statements/bills that overlap or duplicate an already-edited statement
+  const conflictingStatement = allStatements.find(
+    (s) =>
+      Number(s.card_id) === Number(card.id) &&
+      (normalizeDateKey(s.statement_date) === statementDateStr ||
+        getDateRangeOverlapDays(effectiveStart, effectiveEnd, s.statement_start, s.statement_end) > 0)
+  );
+  if (conflictingStatement) {
+    return conflictingStatement;
   }
 
   // Check whether this cycle has any transactions.
   //
   // For a closed cycle:
-  //   cycleStart → cycleEnd
+  //   effectiveStart → effectiveEnd
   //
   // For the current/open cycle:
-  //   cycleStart → today
+  //   effectiveStart → today
   //
-  const effectiveCycleEnd = cycle.isCurrent ? todayStr : cycleEnd;
+  const effectiveCycleEnd = cycle.isCurrent ? todayStr : effectiveEnd;
 
   const cycleHasTxs = cardTxs.some((t) => {
     const d = getTxDateString(t.date);
     const rawD = String(t.date || "").slice(0, 10);
-    return (d >= cycleStart && d <= cycleEnd) || (rawD >= cycleStart && rawD <= cycleEnd);
+    return (d >= effectiveStart && d <= effectiveEnd) || (rawD >= effectiveStart && rawD <= effectiveEnd);
   });
 
-  if (!cycleHasTxs) return;
+  if (!cycleHasTxs) return null;
 
-  const pastStatements = allStatements.filter((s) => Number(s.card_id) === Number(card.id) && s.statement_end < cycleStart);
+  const pastStatements = allStatements.filter(
+    (s) => Number(s.card_id) === Number(card.id) && normalizeDateKey(s.statement_end) < effectiveStart
+  );
   pastStatements.sort((a, b) => String(b.statement_end || '').localeCompare(String(a.statement_end || '')));
   const previousStatement = pastStatements[0];
 
@@ -686,13 +763,13 @@ async function processCycle(
 
   const { purchases, payments: inCyclePayments, refunds: inCycleRefunds } = calcCycleAmounts(
     cardTxs,
-    cycleStart,
-    cycleEnd
+    effectiveStart,
+    effectiveEnd
   );
 
   const closingBalance = Math.max(0, openingBalance + purchases + autoInterest - inCycleRefunds);
 
-  if (closingBalance <= 0) return;
+  if (closingBalance <= 0) return null;
 
   // Calculate due date
   const dueDate = new Date(cycle.isCurrent ? todayStr : cycle.statementDate);
@@ -769,8 +846,8 @@ async function processCycle(
     [
       card.id,
       billId,
-      cycleStart,
-      cycleEnd,
+      effectiveStart,
+      effectiveEnd,
       statementDateStr,
       dueDateStr,
       openingBalance,
@@ -788,25 +865,40 @@ async function processCycle(
     ]
   );
 
-  allStatements.push({
+  const insertedStmt = {
     id: stmtRes.insertId,
     card_id: card.id,
     bill_id: billId,
-    statement_start: cycleStart,
-    statement_end: cycleEnd,
+    statement_start: effectiveStart,
+    statement_end: effectiveEnd,
     statement_date: statementDateStr,
     due_date: dueDateStr,
     opening_balance: openingBalance,
     purchases,
-    refunds: 0,
+    refunds: inCycleRefunds,
     fees: 0,
     interest: autoInterest,
-    payments: 0,
+    payments: stmtPayments,
     closing_balance: closingBalance,
     minimum_due: minimumDue,
-    status: "generated",
+    status: stmtStatus,
+    is_generated: 1,
     is_notified: 0,
-  });
+  };
+  allStatements.push(insertedStmt);
+
+  if (billId && !existingPaidBill) {
+    allBills.push({
+      id: billId,
+      parent_bill_id: template.id,
+      due_date: dueDateStr,
+      status: BILL_STATUS.PENDING,
+      is_paid: 0,
+      amount: closingBalance,
+      notes: `Statement ${statementDateStr}\n\n${template.notes || ""}`,
+      deleted_at: null,
+    });
+  }
 
   if (stateTracker) {
     stateTracker.anyBillChanged = true;
@@ -852,6 +944,8 @@ async function processCycle(
   } catch (e) {
     console.warn('Failed to notify statement generation', e);
   }
+
+  return allStatements.find((s) => Number(s.id) === Number(stmtRes.insertId)) || null;
 }
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -997,7 +1091,7 @@ async function updateExistingStatement(
  * Soft-deletes a statement and its linked bill when balance drops to zero.
  * This frees the cycle to regenerate if balance returns.
  */
-async function softDeleteStatement(statement) {
+async function softDeleteStatement(statement, allStatements = null) {
   const ts = nowIso();
 
   if (statement.bill_id) {
@@ -1010,6 +1104,11 @@ async function softDeleteStatement(statement) {
   await executeSql(`DELETE FROM credit_card_statements WHERE id = ?`, [
     statement.id]
   );
+
+  if (Array.isArray(allStatements)) {
+    const idx = allStatements.findIndex((s) => Number(s.id) === Number(statement.id));
+    if (idx !== -1) allStatements.splice(idx, 1);
+  }
 }
 
 // ─── public: run scheduler for all or scoped active cards ─────────────────────
@@ -1254,9 +1353,26 @@ export async function regenerateCreditCardStatement(statementId) {
   }
 
   const statementDay = Number(card.statement_day);
-  const statementDate = new Date(statement.statement_date);
-  const { cycleStart, cycleEnd } = getCyclePeriod(statementDay, statementDate);
-  const statementDateStr = String(statement.statement_date || "").slice(0, 10);
+  const statementDateStr = normalizeDateKey(statement.statement_date) || String(statement.statement_date || "").slice(0, 10);
+  const [sy, sm, sd] = statementDateStr.split("-").map(Number);
+  const statementDate = sy && sm && sd ? new Date(sy, sm - 1, sd) : new Date(statement.statement_date);
+  const nominalPeriod = getCyclePeriod(statementDay, statementDate);
+
+  const cardStmtsRes = await executeSql(
+    `SELECT * FROM credit_card_statements WHERE card_id = ?`,
+    [card.id]
+  );
+  const orderedCardStatements = sortStatementsChronologically(rowsToArray(cardStmtsRes));
+  const selfIdx = orderedCardStatements.findIndex((s) => Number(s.id) === Number(statement.id));
+  const immediatePrevStmt = selfIdx > 0 ? orderedCardStatements[selfIdx - 1] : null;
+  const chainedStart = immediatePrevStmt ? addDaysToDateKey(immediatePrevStmt.statement_end, 1) : null;
+
+  const { effectiveStart: cycleStart, effectiveEnd: cycleEnd } = resolveEffectiveStatementBounds({
+    statement,
+    nominalStart: nominalPeriod.cycleStart,
+    nominalEnd: nominalPeriod.cycleEnd,
+    chainedCycleStart: chainedStart,
+  });
 
   // If directly linked bill is not paid, check if a paid sibling bill exists for this cycle
   if (!isBillPaid && card.payment_bill_id) {

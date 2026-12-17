@@ -4,7 +4,13 @@ import { createSource, updateSource } from "./sources";
 import { createTransfer } from "./transactions";
 import { createBill, updateBill, deleteBill, syncBillPaymentStatus, emitBillsChanged } from "./bills";
 import events from "./events";
-import { BILL_STATUS } from "./billUtils";
+import {
+  BILL_STATUS,
+  getNextCycleStartFromEnd,
+  normalizeDateKey,
+  resolveEditedStatementCycleDates,
+  sortStatementsChronologically,
+} from "./billUtils";
 
 export async function createCreditCard({
   name,
@@ -730,7 +736,7 @@ export async function getStatementTransactions(sourceId, startDate, endDate) {
 
 export async function getAllCreditCardStatements() {
   const cardsRes = await executeSql(
-    `SELECT id, name, color, currency, source_id FROM credit_cards`,
+    `SELECT id, name, color, currency, source_id, minimum_due_percent FROM credit_cards`,
     []
   );
   const cardsMap = {};
@@ -777,6 +783,7 @@ export async function getAllCreditCardStatements() {
       card_name: card.name,
       card_color: card.color,
       card_currency: card.currency,
+      minimum_due_percent: Number(card.minimum_due_percent || 0),
       source_id: card.source_id,
       bill_status: billStatus,
       bill_is_paid: billIsPaid,
@@ -986,14 +993,49 @@ export async function updateCreditCardStatement(statementId, fields) {
   const newFees = fields.fees != null ? Number(fields.fees) : Number(statement.fees || 0);
   const newInterest = fields.interest != null ? Number(fields.interest) : Number(statement.interest || 0);
   const newRefunds = fields.refunds != null ? Number(fields.refunds) : Number(statement.refunds || 0);
-  const newStatementDate =
-    fields.statement_date != null && String(fields.statement_date).trim() !== ""
-      ? String(fields.statement_date).slice(0, 10)
-      : statement.statement_date;
-  const newDueDate =
-    fields.due_date != null && String(fields.due_date).trim() !== ""
-      ? String(fields.due_date).slice(0, 10)
-      : statement.due_date;
+
+  const {
+    statementStart: newStatementStart,
+    statementEnd: newStatementEnd,
+    statementDate: newStatementDate,
+    dueDate: newDueDate,
+  } = resolveEditedStatementCycleDates({
+    currentStatement: statement,
+    fields,
+  });
+
+  // Check next statement for this card before saving so overlap validation is atomic
+  let nextStatement = null;
+  let nextCycleStart = null;
+  if (statement.card_id && newStatementEnd) {
+    const allCardStmtsRes = await executeSql(
+      `SELECT * FROM credit_card_statements WHERE card_id = ?`,
+      [statement.card_id]
+    );
+    const rawStatements = [];
+    for (let i = 0; i < allCardStmtsRes.rows.length; i++) {
+      rawStatements.push(allCardStmtsRes.rows.item(i));
+    }
+    const orderedStatements = sortStatementsChronologically(rawStatements);
+    const selfIndex = orderedStatements.findIndex((s) => Number(s.id) === Number(statementId));
+    if (selfIndex >= 0 && selfIndex + 1 < orderedStatements.length) {
+      nextStatement = orderedStatements[selfIndex + 1];
+      const endChanged =
+        newStatementEnd !== normalizeDateKey(statement.statement_end);
+      const nextCurrentStart = normalizeDateKey(nextStatement.statement_start);
+      const expectedChainStart = getNextCycleStartFromEnd(newStatementEnd);
+      if (
+        expectedChainStart &&
+        (endChanged || (nextCurrentStart && nextCurrentStart < expectedChainStart))
+      ) {
+        const nextEndKey = normalizeDateKey(nextStatement.statement_end);
+        if (nextEndKey && expectedChainStart > nextEndKey) {
+          throw new Error("Cycle end date overlaps the next statement period");
+        }
+        nextCycleStart = expectedChainStart;
+      }
+    }
+  }
 
   // Calculate new closing balance: Total Amount Due generated for cycle
   const purchases = Number(statement.purchases || 0);
@@ -1017,23 +1059,48 @@ export async function updateCreditCardStatement(statementId, fields) {
 
   await executeSql(
     `UPDATE credit_card_statements 
-     SET opening_balance = ?, fees = ?, interest = ?, refunds = ?, closing_balance = ?, minimum_due = ?, status = ?, is_generated = 0, statement_date = ?, due_date = ?
+     SET opening_balance = ?, fees = ?, interest = ?, refunds = ?, closing_balance = ?, minimum_due = ?, status = ?, is_generated = 0, statement_start = ?, statement_end = ?, statement_date = ?, due_date = ?
      WHERE id = ?`,
-    [newOpeningBalance, newFees, newInterest, newRefunds, closingBalance, minimumDue, newStatus, newStatementDate, newDueDate, statementId]
+    [
+      newOpeningBalance,
+      newFees,
+      newInterest,
+      newRefunds,
+      closingBalance,
+      minimumDue,
+      newStatus,
+      newStatementStart,
+      newStatementEnd,
+      newStatementDate,
+      newDueDate,
+      statementId,
+    ]
   );
+
+  // Chain next statement's start date to the day immediately after this statement's end date
+  if (nextStatement && nextCycleStart && nextCycleStart !== normalizeDateKey(nextStatement.statement_start)) {
+    await executeSql(
+      `UPDATE credit_card_statements SET statement_start = ? WHERE id = ?`,
+      [nextCycleStart, nextStatement.id]
+    );
+  }
 
   // Also update the linked bill amount, due_date, notes, and sync payment status
   if (statement.bill_id) {
-    const billRes = await executeSql(`SELECT status, is_paid, deleted_at, notes, due_date FROM bills WHERE id = ?`, [statement.bill_id]);
+    const billRes = await executeSql(
+      `SELECT status, is_paid, deleted_at, notes, due_date, linked_transaction_id FROM bills WHERE id = ?`,
+      [statement.bill_id]
+    );
     if (billRes.rows.length > 0) {
       const bill = billRes.rows.item(0);
       if (!bill.deleted_at) {
         let updatedNotes = bill.notes;
-        if (fields.statement_date && statement.statement_date) {
+        if (newStatementDate && statement.statement_date) {
           const oldDateStr = String(statement.statement_date).slice(0, 10);
-          const newDateStr = String(fields.statement_date).slice(0, 10);
           if (updatedNotes && updatedNotes.includes(`Statement ${oldDateStr}`)) {
-            updatedNotes = updatedNotes.replace(`Statement ${oldDateStr}`, `Statement ${newDateStr}`);
+            updatedNotes = updatedNotes.replace(`Statement ${oldDateStr}`, `Statement ${newStatementDate}`);
+          } else if (updatedNotes && /Statement\s+\d{4}-\d{2}-\d{2}/.test(updatedNotes)) {
+            updatedNotes = updatedNotes.replace(/Statement\s+\d{4}-\d{2}-\d{2}/, `Statement ${newStatementDate}`);
           }
         }
         const targetBillDueDate =
@@ -1045,11 +1112,37 @@ export async function updateCreditCardStatement(statementId, fields) {
           [closingBalance, updatedNotes, targetBillDueDate, new Date().toISOString(), statement.bill_id]
         );
       }
-      await syncBillPaymentStatus(statement.bill_id);
+
+      const wasBillPaid = bill.status === BILL_STATUS.PAID || Number(bill.is_paid) === 1;
+      let hasLinkedTx = Boolean(bill.linked_transaction_id);
+      if (!hasLinkedTx) {
+        try {
+          const linkRes = await executeSql(
+            `SELECT bill_id FROM bill_linked_transactions WHERE bill_id = ? LIMIT 1`,
+            [statement.bill_id]
+          );
+          hasLinkedTx = linkRes.rows.length > 0;
+        } catch (_) {
+          hasLinkedTx = false;
+        }
+      }
+
+      if (!wasBillPaid || hasLinkedTx || newStatus !== 'paid') {
+        await syncBillPaymentStatus(statement.bill_id);
+      }
     }
   }
 
   if (statement.card_id) {
+    try {
+      const { runCreditCardStatementScheduler } = require("./creditCardScheduler");
+      await runCreditCardStatementScheduler({
+        cardIds: [statement.card_id],
+        skipHealPaidBills: true,
+      });
+    } catch (schedErr) {
+      console.warn("[updateCreditCardStatement] Scheduler sync warning:", schedErr);
+    }
     await refreshCreditCardTotals(statement.card_id);
   }
 

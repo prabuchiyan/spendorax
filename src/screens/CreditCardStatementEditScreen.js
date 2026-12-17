@@ -15,14 +15,16 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
-import { updateCreditCardStatement } from '../services/creditCards';
+import { getStatementTransactions, updateCreditCardStatement } from '../services/creditCards';
 import { useTheme } from '../context/ThemeContext';
 import MuiDateTimePicker from '../components/MuiDateTimePicker';
 import { formatCurrency } from '../utils/numberUtils';
 import { getReadableColor, getSoftTint } from '../utils/budgetDashboardUtils';
 import {
   computeStatementClosingPreview,
+  deriveEndDateFromStatementDate,
   formatStatementDateLabel,
+  getNextCycleStartDate,
   parseLocalDateOnly,
   parseSignedAmount,
   sanitizeDecimalInput,
@@ -51,6 +53,22 @@ function getSafeButtonColor(hexColor, isDarkMode, fallback) {
   return hexColor;
 }
 
+function extractInitialStatementFields(data) {
+  const statementDate = data?.statement_date
+    ? toLocalDateKey(String(data.statement_date).slice(0, 10))
+    : '';
+  const dueDate = data?.due_date
+    ? toLocalDateKey(String(data.due_date).slice(0, 10))
+    : '';
+  const statementStart = data?.statement_start
+    ? toLocalDateKey(String(data.statement_start).slice(0, 10))
+    : '';
+  const statementEnd = data?.statement_end
+    ? toLocalDateKey(String(data.statement_end).slice(0, 10))
+    : deriveEndDateFromStatementDate(statementDate);
+  return { statementDate, dueDate, statementStart, statementEnd };
+}
+
 export default function CreditCardStatementEditScreen({ route, navigation }) {
   const { isDarkMode, theme } = useTheme();
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
@@ -60,13 +78,16 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
   const parsedInitialOpening = Number(editData?.opening_balance ?? 0);
   const safeInitialOpening = Number.isFinite(parsedInitialOpening) ? parsedInitialOpening : 0;
 
-  const [statementDate, setStatementDate] = useState(
-    editData?.statement_date ? toLocalDateKey(String(editData.statement_date).slice(0, 10)) : ''
-  );
-  const [dueDate, setDueDate] = useState(
-    editData?.due_date ? toLocalDateKey(String(editData.due_date).slice(0, 10)) : ''
-  );
-  const [activeDateField, setActiveDateField] = useState(null); // 'statement' | 'due' | null
+  const initialDates = extractInitialStatementFields(editData);
+  const initialStartDate = initialDates.statementStart;
+  const initialEndDate = initialDates.statementEnd;
+
+  const [statementDate, setStatementDate] = useState(initialDates.statementDate);
+  const [dueDate, setDueDate] = useState(initialDates.dueDate);
+  const [statementStart, setStatementStart] = useState(initialStartDate);
+  const [statementEnd, setStatementEnd] = useState(initialEndDate);
+  const [activeDateField, setActiveDateField] = useState(null); // 'statement' | 'due' | 'start' | 'end' | null
+  const [cardTxs, setCardTxs] = useState(null);
 
   const [isOpeningNegative, setIsOpeningNegative] = useState(safeInitialOpening < 0);
   const [openingBalance, setOpeningBalance] = useState(
@@ -96,12 +117,11 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
 
   useEffect(() => {
     if (!editData) return;
-    if (editData.statement_date) {
-      setStatementDate(toLocalDateKey(String(editData.statement_date).slice(0, 10)));
-    }
-    if (editData.due_date) {
-      setDueDate(toLocalDateKey(String(editData.due_date).slice(0, 10)));
-    }
+    const nextDates = extractInitialStatementFields(editData);
+    if (nextDates.statementDate) setStatementDate(nextDates.statementDate);
+    if (nextDates.dueDate) setDueDate(nextDates.dueDate);
+    setStatementStart(nextDates.statementStart);
+    setStatementEnd(nextDates.statementEnd);
     const rawOpening = Number(editData.opening_balance ?? 0);
     const finiteOpening = Number.isFinite(rawOpening) ? rawOpening : 0;
     setIsOpeningNegative(finiteOpening < 0);
@@ -110,6 +130,24 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
     setInterest(editData.interest != null ? String(editData.interest) : '0');
     setRefunds(editData.refunds != null ? String(editData.refunds) : '0');
   }, [editData]);
+
+  useEffect(() => {
+    let active = true;
+    if (!editData?.source_id) {
+      setCardTxs(null);
+      return undefined;
+    }
+    getStatementTransactions(editData.source_id, '1900-01-01', '2999-12-31')
+      .then((rows) => {
+        if (active) setCardTxs(Array.isArray(rows) ? rows : []);
+      })
+      .catch(() => {
+        if (active) setCardTxs(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [editData?.source_id]);
 
   const isCompact = windowWidth < 360;
   const isCompactHeight = windowHeight < 680;
@@ -219,7 +257,30 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
     ? palette.primaryBorder
     : getSoftTint(cardTint, false, palette.primaryBorder);
 
-  const purchases = Number(editData?.purchases || 0);
+  const cycleDatesChanged =
+    Boolean(statementStart && initialStartDate && statementStart !== initialStartDate) ||
+    Boolean(statementEnd && initialEndDate && statementEnd !== initialEndDate);
+
+  const purchases = useMemo(() => {
+    if (
+      cycleDatesChanged &&
+      Array.isArray(cardTxs) &&
+      cardTxs.length > 0 &&
+      statementStart &&
+      statementEnd
+    ) {
+      return cardTxs.reduce((sum, tx) => {
+        if (tx.type !== 'expense') return sum;
+        const dKey = toLocalDateKey(tx.date) || String(tx.date || '').slice(0, 10);
+        if (dKey >= statementStart && dKey <= statementEnd) {
+          return sum + Number(tx.amount || 0);
+        }
+        return sum;
+      }, 0);
+    }
+    return Number(editData?.purchases || 0);
+  }, [cycleDatesChanged, cardTxs, statementStart, statementEnd, editData?.purchases]);
+
   const minimumDuePercent = Number(editData?.minimum_due_percent || 0);
 
   const preview = useMemo(
@@ -249,15 +310,16 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
     (isBillPaid && Math.abs(balanceDelta) < 0.01);
 
   const periodRangeText = useMemo(() => {
-    const startLabel = formatStatementDateLabel(
-      editData?.statement_start ? String(editData.statement_start).slice(0, 10) : ''
-    );
-    const endLabel = formatStatementDateLabel(
-      editData?.statement_end ? String(editData.statement_end).slice(0, 10) : ''
-    );
+    const startLabel = formatStatementDateLabel(statementStart);
+    const endLabel = formatStatementDateLabel(statementEnd);
     if (startLabel && endLabel) return `${startLabel} – ${endLabel}`;
     return editData?.card_name ? 'Manual Statement Adjustment' : 'Statement Preview';
-  }, [editData?.statement_start, editData?.statement_end, editData?.card_name]);
+  }, [statementStart, statementEnd, editData?.card_name]);
+
+  const nextCycleStartLabel = useMemo(() => {
+    const nextStart = getNextCycleStartDate(statementEnd);
+    return nextStart ? formatStatementDateLabel(nextStart) : '';
+  }, [statementEnd]);
 
   const breakdownRows = useMemo(
     () => [
@@ -293,10 +355,17 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
     [preview, palette]
   );
 
-  const activePickerInitialDate = useMemo(
-    () => parseLocalDateOnly(activeDateField === 'due' ? dueDate : statementDate) || new Date(),
-    [activeDateField, dueDate, statementDate]
-  );
+  const activePickerInitialDate = useMemo(() => {
+    const key =
+      activeDateField === 'due'
+        ? dueDate
+        : activeDateField === 'start'
+          ? statementStart
+          : activeDateField === 'end'
+            ? statementEnd
+            : statementDate;
+    return parseLocalDateOnly(key) || new Date();
+  }, [activeDateField, dueDate, statementStart, statementEnd, statementDate]);
 
   const handleOpeningBalanceChange = (text) => {
     const raw = String(text ?? '');
@@ -314,6 +383,13 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
 
   async function handleSave() {
     if (saving) return;
+    if (statementStart && statementEnd && statementStart > statementEnd) {
+      Alert.alert(
+        'Invalid Cycle Dates',
+        'Cycle start date cannot be after cycle end date.'
+      );
+      return;
+    }
     Keyboard.dismiss();
     setSaving(true);
     await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -323,6 +399,8 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
         fees: Math.max(0, parseSignedAmount(fees, false)),
         interest: Math.max(0, parseSignedAmount(interest, false)),
         refunds: Math.max(0, parseSignedAmount(refunds, false)),
+        statement_start: statementStart || undefined,
+        statement_end: statementEnd || undefined,
         statement_date: statementDate || undefined,
         due_date: dueDate || undefined,
       };
@@ -333,7 +411,10 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
       navigation.goBack();
     } catch (error) {
       console.error('Error saving statement details:', error);
-      Alert.alert('Error', 'Failed to save statement details. Please try again.');
+      Alert.alert(
+        'Error',
+        error?.message || 'Failed to save statement details. Please try again.'
+      );
     } finally {
       setSaving(false);
     }
@@ -345,19 +426,35 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
     borderRadius: layout.avatarSize / 2,
   };
 
-  const dateFields = [
-    {
-      key: 'statement',
-      label: 'STATEMENT DATE',
-      value: statementDate,
-      icon: 'calendar-month-outline',
-    },
-    {
-      key: 'due',
-      label: 'DUE DATE',
-      value: dueDate,
-      icon: 'calendar-clock-outline',
-    },
+  const dateRows = [
+    [
+      {
+        key: 'statement',
+        label: 'STATEMENT DATE',
+        value: statementDate,
+        icon: 'calendar-month-outline',
+      },
+      {
+        key: 'due',
+        label: 'DUE DATE',
+        value: dueDate,
+        icon: 'calendar-clock-outline',
+      },
+    ],
+    [
+      {
+        key: 'start',
+        label: 'CYCLE START',
+        value: statementStart,
+        icon: 'calendar-start',
+      },
+      {
+        key: 'end',
+        label: 'CYCLE END',
+        value: statementEnd,
+        icon: 'calendar-end',
+      },
+    ],
   ];
 
   const feeInterestFields = [
@@ -566,7 +663,7 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
             </View>
           </View>
 
-          {/* 2. BILLING DATES CARD (Two full-width rows: Statement Date & Due Date) */}
+          {/* 2. BILLING DATES CARD (2 rows x 2 columns: Statement/Due & Cycle Start/End) */}
           <View
             style={[
               styles.groupedCard,
@@ -578,43 +675,100 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
               !isDarkMode && styles.cardShadowLight,
             ]}
           >
-            {dateFields.map((df, idx) => {
-              const formatted = formatStatementDateLabel(df.value);
-              return (
-                <React.Fragment key={df.key}>
-                  {idx > 0 && (
-                    <View style={[styles.fullDivider, { backgroundColor: palette.divider }]} />
-                  )}
-                  <TouchableOpacity
-                    activeOpacity={0.75}
-                    disabled={saving}
-                    onPress={() => openDatePicker(df.key)}
-                    style={[styles.singleRowPad, { paddingVertical: layout.rowPadVertical }]}
-                  >
-                    <View style={[styles.rowAvatar, avatarDim, { backgroundColor: accentSoftBg }]}>
-                      <MaterialCommunityIcons name={df.icon} size={18} color={accentReadable} />
-                    </View>
+            {dateRows.map((pair, rowIdx) => (
+              <React.Fragment key={`date-row-${rowIdx}`}>
+                {rowIdx > 0 && (
+                  <View style={[styles.fullDivider, { backgroundColor: palette.divider }]} />
+                )}
+                <View style={styles.splitRow}>
+                  {pair.map((df, colIdx) => {
+                    const formatted = formatStatementDateLabel(df.value);
+                    return (
+                      <React.Fragment key={df.key}>
+                        {colIdx > 0 && (
+                          <View
+                            style={[styles.verticalDivider, { backgroundColor: palette.divider }]}
+                          />
+                        )}
+                        <TouchableOpacity
+                          activeOpacity={0.75}
+                          disabled={saving}
+                          onPress={() => openDatePicker(df.key)}
+                          style={[
+                            styles.splitCell,
+                            { paddingVertical: layout.isCompactHeight ? 8 : 10 },
+                          ]}
+                        >
+                          <View style={styles.dateLabelRow}>
+                            <Text
+                              numberOfLines={1}
+                              style={[
+                                styles.fieldLabel,
+                                { color: palette.textSecondary, marginBottom: 0 },
+                              ]}
+                            >
+                              {df.label}
+                            </Text>
+                            <MaterialCommunityIcons
+                              name="pencil-outline"
+                              size={13}
+                              color={accentReadable}
+                            />
+                          </View>
+                          <View style={styles.datePickValueRow}>
+                            <MaterialCommunityIcons
+                              name={df.icon}
+                              size={15}
+                              color={accentReadable}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              adjustsFontSizeToFit
+                              minimumFontScale={0.85}
+                              style={[
+                                styles.dateGridValueText,
+                                {
+                                  color: formatted ? palette.textPrimary : palette.textMuted,
+                                },
+                              ]}
+                            >
+                              {formatted || 'Select Date'}
+                            </Text>
+                          </View>
+                        </TouchableOpacity>
+                      </React.Fragment>
+                    );
+                  })}
+                </View>
+              </React.Fragment>
+            ))}
 
-                    <View style={styles.rowContent}>
-                      <Text style={[styles.fieldLabel, { color: palette.textSecondary }]}>
-                        {df.label}
-                      </Text>
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.dateValueText,
-                          { color: formatted ? palette.textPrimary : palette.textMuted },
-                        ]}
-                      >
-                        {formatted || 'Select Date'}
-                      </Text>
-                    </View>
-
-                    <MaterialCommunityIcons name="pencil-outline" size={17} color={accentReadable} />
-                  </TouchableOpacity>
-                </React.Fragment>
-              );
-            })}
+            {Boolean(nextCycleStartLabel) && (
+              <View
+                style={[
+                  styles.nextCycleHintBar,
+                  {
+                    backgroundColor: palette.surfaceSubtle,
+                    borderTopColor: palette.divider,
+                  },
+                ]}
+              >
+                <MaterialCommunityIcons
+                  name="calendar-arrow-right"
+                  size={14}
+                  color={accentReadable}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[styles.nextCycleHintText, { color: palette.textSecondary }]}
+                >
+                  Next cycle starts on{' '}
+                  <Text style={{ color: palette.textPrimary, fontWeight: '700' }}>
+                    {nextCycleStartLabel}
+                  </Text>
+                </Text>
+              </View>
+            )}
           </View>
 
           {/* 3. STATEMENT ADJUSTMENTS CARD */}
@@ -863,6 +1017,16 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
       <MuiDateTimePicker
         visible={Boolean(activeDateField)}
         initialDate={activePickerInitialDate}
+        minDate={
+          activeDateField === 'end' && statementStart
+            ? parseLocalDateOnly(statementStart)
+            : null
+        }
+        maxDate={
+          activeDateField === 'start' && statementEnd
+            ? parseLocalDateOnly(statementEnd)
+            : null
+        }
         hideTime={true}
         onClose={() => setActiveDateField(null)}
         onSelect={(d) => {
@@ -870,8 +1034,30 @@ export default function CreditCardStatementEditScreen({ route, navigation }) {
           if (pickedKey) {
             if (activeDateField === 'due') {
               setDueDate(pickedKey);
+            } else if (activeDateField === 'start') {
+              if (statementEnd && pickedKey > statementEnd) {
+                Alert.alert(
+                  'Invalid Cycle Start',
+                  'Cycle start date cannot be after cycle end date.'
+                );
+              } else {
+                setStatementStart(pickedKey);
+              }
+            } else if (activeDateField === 'end') {
+              if (statementStart && pickedKey < statementStart) {
+                Alert.alert(
+                  'Invalid Cycle End',
+                  'Cycle end date cannot be before cycle start date.'
+                );
+              } else {
+                setStatementEnd(pickedKey);
+              }
             } else {
               setStatementDate(pickedKey);
+              const derivedEnd = deriveEndDateFromStatementDate(pickedKey);
+              if (derivedEnd) {
+                setStatementEnd(derivedEnd);
+              }
             }
           }
           setActiveDateField(null);
@@ -1092,6 +1278,39 @@ const styles = StyleSheet.create({
   dateValueText: {
     fontSize: 15.5,
     fontWeight: '700',
+  },
+  dateLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 4,
+    marginBottom: 4,
+  },
+  datePickValueRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
+  dateGridValueText: {
+    flex: 1,
+    minWidth: 0,
+    fontSize: 14.5,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  nextCycleHintBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderTopWidth: 1,
+  },
+  nextCycleHintText: {
+    flex: 1,
+    fontSize: 11.5,
+    fontWeight: '500',
   },
   tabularNum: {
     fontVariant: ['tabular-nums'],

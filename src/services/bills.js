@@ -1872,6 +1872,24 @@ async function backfillMissingOccurrenceKeys(template) {
  * Safe to call multiple times — existing dates are queried from DB first
  * and skipped.
  */
+async function getCreditCardPaymentBillIdSet() {
+  try {
+    const ccRes = await executeSql(
+      `SELECT payment_bill_id
+       FROM credit_cards
+       WHERE payment_bill_id IS NOT NULL`,
+      [],
+    );
+    return new Set(
+      rowsToArray(ccRes)
+        .map((row) => Number(row.payment_bill_id))
+        .filter(Boolean),
+    );
+  } catch (e) {
+    return new Set();
+  }
+}
+
 export async function backfillBillOccurrences(templateId) {
   await ensureRecurringOccurrenceColumn();
   await ensureRecurringOccurrenceUniqueIndex();
@@ -1881,6 +1899,11 @@ export async function backfillBillOccurrences(templateId) {
 
   if (!Number.isInteger(numericTemplateId) || numericTemplateId <= 0) {
     console.warn("[backfillBillOccurrences] Invalid template ID:", templateId);
+    return;
+  }
+
+  const ccPaymentBillIds = await getCreditCardPaymentBillIdSet();
+  if (ccPaymentBillIds.has(numericTemplateId)) {
     return;
   }
 
@@ -3396,11 +3419,14 @@ async function deduplicateOccurrenceGroup({
 
 export async function healDuplicateBills() {
   try {
+    const ccPaymentBillIds = await getCreditCardPaymentBillIdSet();
     const templatesRes = await executeSql(
       `SELECT * FROM bills WHERE is_recurring = 1 AND parent_bill_id IS NULL AND deleted_at IS NULL`,
       []
     );
-    const templates = rowsToArray(templatesRes);
+    const templates = rowsToArray(templatesRes).filter(
+      (t) => !ccPaymentBillIds.has(Number(t.id))
+    );
 
     const allChildrenRes = await executeSql(
       `SELECT * FROM bills WHERE parent_bill_id IS NOT NULL AND deleted_at IS NULL`,
@@ -5639,13 +5665,16 @@ export async function runRecurringScheduler() {
   await syncBillStatuses();
   const rows = (await fetchAllBillsRaw()).map(normalizeBill).filter(Boolean);
 
-  // Only recurring templates.
+  const ccPaymentBillIds = await getCreditCardPaymentBillIdSet();
+
+  // Only recurring templates (credit card payment templates are managed by creditCardScheduler).
   const templates = rows.filter(
     (bill) =>
       Number(bill.is_recurring) === 1 &&
       !bill.parent_bill_id &&
       bill.recurrence_type &&
-      !bill.deleted_at,
+      !bill.deleted_at &&
+      !ccPaymentBillIds.has(Number(bill.id)),
   );
 
   for (const template of templates) {

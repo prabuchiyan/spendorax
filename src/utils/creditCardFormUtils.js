@@ -140,6 +140,31 @@ export function formatStatementDateLabel(dateInput) {
   });
 }
 
+/**
+ * Shifts a local date input by deltaDays without UTC timezone rollover.
+ */
+export function addDaysToLocalDateKey(dateInput, deltaDays) {
+  const d = parseLocalDateOnly(dateInput);
+  if (!d || !Number.isFinite(Number(deltaDays))) return '';
+  return toLocalDateKey(
+    new Date(d.getFullYear(), d.getMonth(), d.getDate() + Math.trunc(Number(deltaDays)))
+  );
+}
+
+/**
+ * Auto-derives billing cycle end date as the day before the statement generation date.
+ */
+export function deriveEndDateFromStatementDate(statementDate) {
+  return addDaysToLocalDateKey(statementDate, -1);
+}
+
+/**
+ * Computes the next cycle's start date as the day immediately after the current cycle end date.
+ */
+export function getNextCycleStartDate(statementEnd) {
+  return addDaysToLocalDateKey(statementEnd, 1);
+}
+
 function roundCurrency2(value) {
   const num = Number(value || 0);
   if (!Number.isFinite(num) || num === 0) return 0;

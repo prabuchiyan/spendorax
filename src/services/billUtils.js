@@ -502,3 +502,237 @@ export function canBillBeMarkedPaid(bill, options = {}) {
 
   return dueParts.ymIdx >= minAllowedYmIdx;
 }
+
+/**
+ * Normalizes a Date, ISO timestamp, or YYYY-MM-DD value into a local YYYY-MM-DD string.
+ */
+export function normalizeDateKey(dateInput) {
+  if (!dateInput) return null;
+  if (dateInput instanceof Date) {
+    if (Number.isNaN(dateInput.getTime())) return null;
+    const yyyy = dateInput.getFullYear();
+    const mm = String(dateInput.getMonth() + 1).padStart(2, "0");
+    const dd = String(dateInput.getDate()).padStart(2, "0");
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  const str = String(dateInput).trim();
+  const match = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (match) {
+    const y = Number(match[1]);
+    const m = Number(match[2]);
+    const d = Number(match[3]);
+    const check = new Date(y, m - 1, d);
+    if (check.getFullYear() === y && check.getMonth() === m - 1 && check.getDate() === d) {
+      return `${match[1]}-${match[2]}-${match[3]}`;
+    }
+    return null;
+  }
+  const parsed = new Date(str);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, "0")}-${String(parsed.getDate()).padStart(2, "0")}`;
+}
+
+/**
+ * Shifts a calendar date key (YYYY-MM-DD) by deltaDays using local calendar math.
+ */
+export function addDaysToDateKey(dateInput, deltaDays) {
+  const key = normalizeDateKey(dateInput);
+  if (!key || !Number.isFinite(Number(deltaDays))) return null;
+  const [y, m, d] = key.split("-").map(Number);
+  const shifted = new Date(y, m - 1, d + Math.trunc(Number(deltaDays)));
+  return normalizeDateKey(shifted);
+}
+
+/**
+ * Returns the day after a billing cycle's end date, which is when the next cycle starts.
+ */
+export function getNextCycleStartFromEnd(statementEnd) {
+  return addDaysToDateKey(statementEnd, 1);
+}
+
+/**
+ * Resolves edited statement start, end, statement_date, and due_date values consistently.
+ * Auto-derives statement_end = statement_date - 1 day when statement_date changed without explicit end.
+ */
+export function resolveEditedStatementCycleDates({ currentStatement, fields = {} } = {}) {
+  const currentDateKey = normalizeDateKey(currentStatement?.statement_date);
+  const requestedDateKey =
+    fields.statement_date != null && String(fields.statement_date).trim() !== ""
+      ? normalizeDateKey(fields.statement_date)
+      : null;
+  if (fields.statement_date != null && String(fields.statement_date).trim() !== "" && !requestedDateKey) {
+    throw new Error("Invalid statement date");
+  }
+  const statementDate = requestedDateKey || currentDateKey || null;
+
+  const currentStartKey = normalizeDateKey(currentStatement?.statement_start);
+  const requestedStartKey =
+    fields.statement_start != null && String(fields.statement_start).trim() !== ""
+      ? normalizeDateKey(fields.statement_start)
+      : null;
+  if (fields.statement_start != null && String(fields.statement_start).trim() !== "" && !requestedStartKey) {
+    throw new Error("Invalid cycle start date");
+  }
+  const statementStart = requestedStartKey || currentStartKey || null;
+
+  const currentEndKey = normalizeDateKey(currentStatement?.statement_end);
+  const hasExplicitEnd =
+    fields.statement_end != null && String(fields.statement_end).trim() !== "";
+  const requestedEndKey = hasExplicitEnd ? normalizeDateKey(fields.statement_end) : null;
+  if (hasExplicitEnd && !requestedEndKey) {
+    throw new Error("Invalid cycle end date");
+  }
+
+  let statementEnd;
+  if (requestedEndKey) {
+    statementEnd = requestedEndKey;
+  } else if (requestedDateKey && requestedDateKey !== currentDateKey) {
+    statementEnd = addDaysToDateKey(requestedDateKey, -1);
+  } else {
+    statementEnd = currentEndKey || (statementDate ? addDaysToDateKey(statementDate, -1) : null);
+  }
+
+  if (statementStart && statementEnd && statementStart > statementEnd) {
+    throw new Error("Cycle start date cannot be after cycle end date");
+  }
+
+  const dueDate =
+    fields.due_date != null && String(fields.due_date).trim() !== ""
+      ? (normalizeDateKey(fields.due_date) || String(fields.due_date).slice(0, 10))
+      : (normalizeDateKey(currentStatement?.due_date) || currentStatement?.due_date || null);
+
+  return {
+    statementStart,
+    statementEnd,
+    statementDate,
+    dueDate,
+  };
+}
+
+/**
+ * Computes inclusive overlapping days between two YYYY-MM-DD ranges [startA..endA] and [startB..endB].
+ */
+export function getDateRangeOverlapDays(startA, endA, startB, endB) {
+  const sA = normalizeDateKey(startA);
+  const eA = normalizeDateKey(endA);
+  const sB = normalizeDateKey(startB);
+  const eB = normalizeDateKey(endB);
+  if (!sA || !eA || !sB || !eB) return 0;
+  const maxStart = sA > sB ? sA : sB;
+  const minEnd = eA < eB ? eA : eB;
+  if (maxStart > minEnd) return 0;
+  const [y1, m1, d1] = maxStart.split("-").map(Number);
+  const [y2, m2, d2] = minEnd.split("-").map(Number);
+  const ms = new Date(y2, m2 - 1, d2).getTime() - new Date(y1, m1 - 1, d1).getTime();
+  return Math.round(ms / (1000 * 60 * 60 * 24)) + 1;
+}
+
+/**
+ * Sorts a card's statements chronologically by start date, statement date, then id.
+ */
+export function sortStatementsChronologically(statements) {
+  return [...(statements || [])].sort((a, b) => {
+    const startCmp = String(a.statement_start || "").localeCompare(String(b.statement_start || ""));
+    if (startCmp !== 0) return startCmp;
+    const dateCmp = String(a.statement_date || "").localeCompare(String(b.statement_date || ""));
+    if (dateCmp !== 0) return dateCmp;
+    return Number(a.id || 0) - Number(b.id || 0);
+  });
+}
+
+/**
+ * Resolves effective [cycleStart, cycleEnd] for an existing statement while preserving manual edits
+ * and enforcing continuity with any prior cycle's end date.
+ */
+export function resolveEffectiveStatementBounds({
+  statement,
+  nominalStart,
+  nominalEnd,
+  chainedCycleStart = null,
+}) {
+  const isManual = Number(statement?.is_generated) === 0;
+  let effectiveStart = isManual
+    ? (normalizeDateKey(statement?.statement_start) || chainedCycleStart || nominalStart)
+    : (chainedCycleStart || nominalStart);
+  if (chainedCycleStart && effectiveStart && effectiveStart < chainedCycleStart) {
+    effectiveStart = chainedCycleStart;
+  }
+  const effectiveEnd = isManual
+    ? (normalizeDateKey(statement?.statement_end) || nominalEnd)
+    : nominalEnd;
+  return { effectiveStart, effectiveEnd };
+}
+
+/**
+ * Pairs existing statements for a card one-to-one with generated nominal cycles without duplicates.
+ * Pass 1 pairs exact statement_date matches; Pass 2 pairs edited statements by period overlap & date proximity.
+ */
+export function matchStatementsToCycles(cardStatements, cycles) {
+  const matchedByCycleIdx = new Map();
+  const claimedStmtIds = new Set();
+
+  const sortedStatements = sortStatementsChronologically(cardStatements);
+
+  // Pass 1: exact statement_date match (prefer best overlap if duplicate date keys somehow exist)
+  cycles.forEach((cycle, idx) => {
+    const exactMatches = sortedStatements.filter(
+      (s) =>
+        !claimedStmtIds.has(Number(s.id)) &&
+        normalizeDateKey(s.statement_date) === cycle.statementDateStr
+    );
+    if (exactMatches.length === 0) return;
+
+    exactMatches.sort((a, b) => {
+      const ovA = getDateRangeOverlapDays(a.statement_start, a.statement_end, cycle.cycleStart, cycle.cycleEnd);
+      const ovB = getDateRangeOverlapDays(b.statement_start, b.statement_end, cycle.cycleStart, cycle.cycleEnd);
+      if (ovA !== ovB) return ovB - ovA;
+      return Number(a.id || 0) - Number(b.id || 0);
+    });
+
+    const chosen = exactMatches[0];
+    matchedByCycleIdx.set(idx, chosen);
+    claimedStmtIds.add(Number(chosen.id));
+  });
+
+  // Pass 2: match remaining (edited) statements to unclaimed nominal cycles
+  const candidates = [];
+  cycles.forEach((cycle, idx) => {
+    if (matchedByCycleIdx.has(idx)) return;
+    for (const stmt of sortedStatements) {
+      if (claimedStmtIds.has(Number(stmt.id))) continue;
+      const overlap = getDateRangeOverlapDays(
+        stmt.statement_start,
+        stmt.statement_end,
+        cycle.cycleStart,
+        cycle.cycleEnd
+      );
+      const stmtDateKey = normalizeDateKey(stmt.statement_date);
+      let dateDist = 9999;
+      if (stmtDateKey && cycle.statementDateStr) {
+        const [y1, m1, d1] = stmtDateKey.split("-").map(Number);
+        const [y2, m2, d2] = cycle.statementDateStr.split("-").map(Number);
+        dateDist = Math.abs(
+          Math.round((new Date(y2, m2 - 1, d2) - new Date(y1, m1 - 1, d1)) / (1000 * 60 * 60 * 24))
+        );
+      }
+      if (overlap > 0 || dateDist <= 20) {
+        candidates.push({ idx, stmt, overlap, dateDist });
+      }
+    }
+  });
+
+  candidates.sort((a, b) => {
+    if (a.overlap !== b.overlap) return b.overlap - a.overlap;
+    if (a.dateDist !== b.dateDist) return a.dateDist - b.dateDist;
+    if (a.idx !== b.idx) return a.idx - b.idx;
+    return Number(a.stmt.id || 0) - Number(b.stmt.id || 0);
+  });
+
+  for (const c of candidates) {
+    if (matchedByCycleIdx.has(c.idx) || claimedStmtIds.has(Number(c.stmt.id))) continue;
+    matchedByCycleIdx.set(c.idx, c.stmt);
+    claimedStmtIds.add(Number(c.stmt.id));
+  }
+
+  return matchedByCycleIdx;
+}
