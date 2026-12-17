@@ -19,6 +19,7 @@ import { useTheme } from "../context/ThemeContext";
 import { useLoans } from "../redux/hooks";
 import CurrencyText from "../components/CurrencyText";
 import CommonBottomSheetModal from "../components/CommonBottomSheetModal";
+import ScreenListLoader from "../components/ScreenListLoader";
 import {
   computeActionGridLayout,
   getLoanActionsConfig,
@@ -96,20 +97,39 @@ export default function LoanDetailsScreen({ route, navigation }) {
   const [expandedActivityId, setExpandedActivityId] = useState(null);
   const [unlinkingTxId, setUnlinkingTxId] = useState(null);
   const [unlinkConfirmTx, setUnlinkConfirmTx] = useState(null);
+  const [loadingLoan, setLoadingLoan] = useState(!reduxLoan);
+  const [loadingTxs, setLoadingTxs] = useState(true);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    (async () => {
-      if (!id) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
+  useEffect(() => {
+    let active = true;
+    (async () => {
       try {
+        if (!id) return;
         if (!reduxLoan) {
           const l = await getLoanById(id);
-          setLocalLoan(l);
+          if (active && mountedRef.current) {
+            setLocalLoan(l);
+          }
         }
       } catch (error) {
         console.error("Failed to load loan:", error);
+      } finally {
+        if (active && mountedRef.current) {
+          setLoadingLoan(false);
+        }
       }
     })();
+    return () => {
+      active = false;
+    };
   }, [id]);
 
   const hasLoadedTxRef = useRef(false);
@@ -184,16 +204,30 @@ export default function LoanDetailsScreen({ route, navigation }) {
     dirtyTxRef.current = false;
 
     if (!id) {
-      setLinkedTxs([]);
+      if (mountedRef.current) {
+        setLinkedTxs([]);
+        setLoadingTxs(false);
+      }
       return;
     }
 
+    if (mountedRef.current) {
+      setLoadingTxs(true);
+    }
     try {
       const linked = await getTransactionsByLoanId(id);
-      setLinkedTxs(Array.isArray(linked) ? linked : []);
+      if (mountedRef.current) {
+        setLinkedTxs(Array.isArray(linked) ? linked : []);
+      }
     } catch (error) {
       console.error("Failed to load linked transactions:", error);
-      setLinkedTxs([]);
+      if (mountedRef.current) {
+        setLinkedTxs([]);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setLoadingTxs(false);
+      }
     }
   }
 
@@ -244,7 +278,23 @@ export default function LoanDetailsScreen({ route, navigation }) {
     [actionsWidth, fallbackActionsWidth, actionsConfig.secondary.length],
   );
 
-  if (!loan) return null;
+  if (!loan) {
+    if (loadingLoan) {
+      return (
+        <View
+          style={{
+            flex: 1,
+            backgroundColor: theme.bg,
+            justifyContent: "center",
+            padding: 16,
+          }}
+        >
+          <ScreenListLoader message="Loading loan details..." count={3} />
+        </View>
+      );
+    }
+    return null;
+  }
 
   const isLent = (loan.loan_direction || "BORROWED") === "LENT";
   const isClosed = loan.status === "Closed";
@@ -691,28 +741,32 @@ export default function LoanDetailsScreen({ route, navigation }) {
         {/* ================= EMPTY STATE ================= */}
 
         {linkedTxs.length === 0 ? (
-          <View style={styles.activityEmpty}>
-            <View
-              style={[
-                styles.activityEmptyIcon,
-                { backgroundColor: theme.cardBgSecondary },
-              ]}
-            >
-              <MaterialCommunityIcons
-                name="timeline-outline"
-                size={34}
-                color={theme.textMuted}
-              />
+          loadingTxs ? (
+            <ScreenListLoader message="Loading loan activity..." count={2} compact />
+          ) : (
+            <View style={styles.activityEmpty}>
+              <View
+                style={[
+                  styles.activityEmptyIcon,
+                  { backgroundColor: theme.cardBgSecondary },
+                ]}
+              >
+                <MaterialCommunityIcons
+                  name="timeline-outline"
+                  size={34}
+                  color={theme.textMuted}
+                />
+              </View>
+
+              <Text style={[styles.activityEmptyTitle, { color: theme.textPrimary }]}>
+                No loan activity yet
+              </Text>
+
+              <Text style={[styles.activityEmptyText, { color: theme.textSecondary }]}>
+                Payments and additional borrowing will appear here.
+              </Text>
             </View>
-
-            <Text style={[styles.activityEmptyTitle, { color: theme.textPrimary }]}>
-              No loan activity yet
-            </Text>
-
-            <Text style={[styles.activityEmptyText, { color: theme.textSecondary }]}>
-              Payments and additional borrowing will appear here.
-            </Text>
-          </View>
+          )
         ) : (
           <View style={styles.activityList}>
             {linkedTxs.map((tx, index) => {

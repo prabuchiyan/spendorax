@@ -27,6 +27,7 @@ import TransactionListItem from '../components/TransactionListItem';
 import CurrencyText from '../components/CurrencyText';
 import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 import CommonBottomSheetModal from '../components/CommonBottomSheetModal';
+import ScreenListLoader from '../components/ScreenListLoader';
 import events from '../services/events';
 import { useTheme } from '../context/ThemeContext';
 import { useBalanceVisibility } from '../context/BalanceVisibilityContext';
@@ -100,7 +101,7 @@ export default function TransactionsScreen({ navigation }) {
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [isFiltering, setIsFiltering] = useState(false);
+  const [isFiltering, setIsFiltering] = useState(true);
 
   const [actionSheetItem, setActionSheetItem] = useState(null);
   const [deleteConfirmVisible, setDeleteConfirmVisible] = useState(false);
@@ -1284,9 +1285,7 @@ export default function TransactionsScreen({ navigation }) {
         }
         ListEmptyComponent={
           isFiltering ? (
-            <View style={styles.loadingEmptyWrap}>
-              <ActivityIndicator size="small" color={palette.primary} />
-            </View>
+            <ScreenListLoader message="Loading your transactions..." />
           ) : (
             <View
               style={[

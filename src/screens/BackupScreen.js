@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { View, ScrollView, StyleSheet, Alert, Platform } from 'react-native';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import { View, ScrollView, StyleSheet, Alert, Platform, ActivityIndicator } from 'react-native';
 import * as FileSystem from 'expo-file-system';
 import {
   Text,
@@ -50,6 +50,8 @@ export default function BackupScreen() {
   const { isDarkMode, theme } = useTheme();
   const [lastBackupTime, setLastBackupTime] = useState(null);
   const [dbSummary, setDbSummary] = useState({ totalTransactions: 0, months: {} });
+  const [loadingSummary, setLoadingSummary] = useState(true);
+  const mountedRef = useRef(true);
   const [backupData, setBackupData] = useState(null);
   const [showSelector, setShowSelector] = useState(false);
   const [progressState, setProgressState] = useState(INITIAL_PROGRESS_STATE);
@@ -58,10 +60,28 @@ export default function BackupScreen() {
   const [autoStatus, setAutoStatus] = useState(null);
   const [showTimePicker, setShowTimePicker] = useState(false);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const refreshLocalSummary = useCallback(async () => {
-    const summary = await getLocalBackupSummary();
-    setDbSummary(summary);
-    return summary;
+    try {
+      const summary = await getLocalBackupSummary();
+      if (mountedRef.current) {
+        setDbSummary(summary);
+      }
+      return summary;
+    } catch (e) {
+      console.warn('BackupScreen summary error:', e);
+      return { totalTransactions: 0, months: {} };
+    } finally {
+      if (mountedRef.current) {
+        setLoadingSummary(false);
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -360,14 +380,30 @@ export default function BackupScreen() {
         >
           <MaterialCommunityIcons name="database-outline" size={20} color={Colors.primary} />
           <View style={{ flex: 1, marginLeft: 10 }}>
-            <Text style={[styles.dbStatusTitle, { color: theme.textPrimary }]}>
-              {dbSummary.totalTransactions.toLocaleString()} Transactions Stored
-            </Text>
-            <Text style={[styles.dbStatusSub, { color: theme.textSecondary }]}>
-              {monthCountInDb > 0
-                ? `Spanning ${monthCountInDb} ${monthCountInDb === 1 ? 'month' : 'months'} on this device`
-                : 'No transactions on this device yet'}
-            </Text>
+            {loadingSummary ? (
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <ActivityIndicator size="small" color={Colors.primary} style={{ marginRight: 10 }} />
+                <View>
+                  <Text style={[styles.dbStatusTitle, { color: theme.textPrimary }]}>
+                    Checking stored data...
+                  </Text>
+                  <Text style={[styles.dbStatusSub, { color: theme.textSecondary }]}>
+                    Reading transactions on this device
+                  </Text>
+                </View>
+              </View>
+            ) : (
+              <>
+                <Text style={[styles.dbStatusTitle, { color: theme.textPrimary }]}>
+                  {dbSummary.totalTransactions.toLocaleString()} Transactions Stored
+                </Text>
+                <Text style={[styles.dbStatusSub, { color: theme.textSecondary }]}>
+                  {monthCountInDb > 0
+                    ? `Spanning ${monthCountInDb} ${monthCountInDb === 1 ? 'month' : 'months'} on this device`
+                    : 'No transactions on this device yet'}
+                </Text>
+              </>
+            )}
           </View>
         </View>
 

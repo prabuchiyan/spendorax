@@ -12,6 +12,7 @@ import {
   "react-native";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import MuiDateTimePicker from "../components/MuiDateTimePicker";
+import ScreenListLoader from "../components/ScreenListLoader";
 import {
   getNotifications,
   updateNotification
@@ -87,6 +88,8 @@ function formatTime(hour, minute) {
 export default function NotificationSettingsScreen() {
   const { isDarkMode, theme } = useTheme();
   const [notifications, setNotifications] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const mountedRef = useRef(true);
   const [editingId, setEditingId] = useState(null);
   const [showTimePicker, setShowTimePicker] = useState(false);
   const [tempTime, setTempTime] = useState(new Date());
@@ -94,12 +97,26 @@ export default function NotificationSettingsScreen() {
   const editingNotificationRef = useRef(null);
 
   const load = useCallback(async () => {
-    const rows = await getNotifications();
-    setNotifications(rows);
+    try {
+      const rows = await getNotifications();
+      if (mountedRef.current) {
+        setNotifications(rows || []);
+      }
+    } catch (e) {
+      console.warn("NotificationSettingsScreen load error:", e);
+    } finally {
+      if (mountedRef.current) {
+        setLoading(false);
+      }
+    }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     load();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [load]);
 
   async function handleToggle(notification) {
@@ -267,7 +284,10 @@ export default function NotificationSettingsScreen() {
           </Text>
         </View>
 
-        {notifications.map((notification) => {
+        {loading && notifications.length === 0 ? (
+          <ScreenListLoader message="Loading notification preferences..." count={3} />
+        ) : (
+          notifications.map((notification) => {
           const meta = TYPE_META[notification.type] || {
             icon: "bell-outline",
             color: "#64748B",
@@ -330,7 +350,8 @@ export default function NotificationSettingsScreen() {
               }
             </View>);
 
-        })}
+        })
+        )}
 
         <View style={{ height: 40 }} />
       </ScrollView>

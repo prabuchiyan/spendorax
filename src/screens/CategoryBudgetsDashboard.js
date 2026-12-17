@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback, useLayoutEffect, useRef } from 'react';
+import React, { useState, useMemo, useCallback, useLayoutEffect, useRef, useEffect } from 'react';
 import {
   View,
   Text,
@@ -9,7 +9,6 @@ import {
   RefreshControl,
   StyleSheet,
   Platform,
-  InteractionManager,
   useWindowDimensions,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
@@ -36,6 +35,7 @@ import { getCategoryBudgetsForMonth } from '../services/categoryBudgets';
 import { getHomeExpenseTransactions } from '../services/transactions';
 import { getCategories } from '../services/categories';
 import CurrencyText from '../components/CurrencyText';
+import ScreenListLoader from '../components/ScreenListLoader';
 import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 import { formatCompactAmount } from '../utils/numberUtils';
 import {
@@ -87,10 +87,21 @@ export default function CategoryBudgetsDashboard({ navigation }) {
   const [statusFilter, setStatusFilter] = useState('all');
   const [sortMode, setSortMode] = useState('pct_desc');
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(
+    !Array.isArray(reduxCategoryBudgets) || reduxCategoryBudgets.length === 0
+  );
   const [actionSheetItem, setActionSheetItem] = useState(null);
 
   const flatListRef = useRef(null);
   const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const now = new Date();
   const currentMonth = now.getMonth() + 1;
@@ -242,7 +253,7 @@ export default function CategoryBudgetsDashboard({ navigation }) {
         getCategoryBudgetsForMonth(month, year),
       ]);
 
-      if (seq !== requestSeqRef.current) return;
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
 
       const safeCategories = Array.isArray(allCategories) ? allCategories : [];
       const allCategoriesMap = {};
@@ -274,7 +285,8 @@ export default function CategoryBudgetsDashboard({ navigation }) {
     } catch (error) {
       console.error('CategoryBudgetsDashboard load error:', error);
     } finally {
-      if (seq === requestSeqRef.current) {
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setInitialLoading(false);
         setIsRefreshing(false);
       }
     }
@@ -282,16 +294,7 @@ export default function CategoryBudgetsDashboard({ navigation }) {
 
   useFocusEffect(
     useCallback(() => {
-      let active = true;
-      const task = InteractionManager.runAfterInteractions(() => {
-        if (active) {
-          loadDashboard();
-        }
-      });
-      return () => {
-        active = false;
-        task?.cancel?.();
-      };
+      loadDashboard();
     }, [loadDashboard])
   );
 
@@ -1477,72 +1480,76 @@ export default function CategoryBudgetsDashboard({ navigation }) {
           layout.isWide && styles.wideContainer,
         ]}
         ListEmptyComponent={
-          <View
-            style={[
-              styles.emptyStateCard,
-              {
-                backgroundColor: palette.cardBg,
-                borderColor: palette.cardBorder,
-                borderRadius: layout.cardRadius,
-              },
-              !isDarkMode && styles.cardShadowLight,
-            ]}
-          >
+          initialLoading && categoryBudgetsState.length === 0 ? (
+            <ScreenListLoader message="Loading budget dashboard..." />
+          ) : (
             <View
               style={[
-                styles.emptyIconCircle,
-                { backgroundColor: palette.primarySoft },
-              ]}
-            >
-              <MaterialCommunityIcons
-                name={
-                  categoryBudgetsState.length > 0
-                    ? 'magnify-close'
-                    : 'bullseye-arrow'
-                }
-                size={32}
-                color={palette.primary}
-              />
-            </View>
-
-            <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
-              {categoryBudgetsState.length > 0
-                ? 'No matching category budgets'
-                : 'No category budgets set'}
-            </Text>
-
-            <Text
-              style={[styles.emptySubtitle, { color: palette.textSecondary }]}
-            >
-              {categoryBudgetsState.length > 0
-                ? 'Try clearing your search or status filter.'
-                : `Set category spending limits for ${currentMonthLabel} to track progress here.`}
-            </Text>
-
-            <TouchableOpacity
-              activeOpacity={0.85}
-              onPress={
-                categoryBudgetsState.length > 0
-                  ? resetFilters
-                  : navigateToBudgets
-              }
-              style={[
-                styles.emptyActionBtn,
+                styles.emptyStateCard,
                 {
-                  backgroundColor: palette.primarySoft,
-                  borderColor: palette.primaryBorder,
+                  backgroundColor: palette.cardBg,
+                  borderColor: palette.cardBorder,
+                  borderRadius: layout.cardRadius,
                 },
+                !isDarkMode && styles.cardShadowLight,
               ]}
             >
+              <View
+                style={[
+                  styles.emptyIconCircle,
+                  { backgroundColor: palette.primarySoft },
+                ]}
+              >
+                <MaterialCommunityIcons
+                  name={
+                    categoryBudgetsState.length > 0
+                      ? 'magnify-close'
+                      : 'bullseye-arrow'
+                  }
+                  size={32}
+                  color={palette.primary}
+                />
+              </View>
+
+              <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
+                {categoryBudgetsState.length > 0
+                  ? 'No matching category budgets'
+                  : 'No category budgets set'}
+              </Text>
+
               <Text
-                style={[styles.emptyActionText, { color: palette.primaryText }]}
+                style={[styles.emptySubtitle, { color: palette.textSecondary }]}
               >
                 {categoryBudgetsState.length > 0
-                  ? 'Reset Filters'
-                  : 'Set Category Budgets'}
+                  ? 'Try clearing your search or status filter.'
+                  : `Set category spending limits for ${currentMonthLabel} to track progress here.`}
               </Text>
-            </TouchableOpacity>
-          </View>
+
+              <TouchableOpacity
+                activeOpacity={0.85}
+                onPress={
+                  categoryBudgetsState.length > 0
+                    ? resetFilters
+                    : navigateToBudgets
+                }
+                style={[
+                  styles.emptyActionBtn,
+                  {
+                    backgroundColor: palette.primarySoft,
+                    borderColor: palette.primaryBorder,
+                  },
+                ]}
+              >
+                <Text
+                  style={[styles.emptyActionText, { color: palette.primaryText }]}
+                >
+                  {categoryBudgetsState.length > 0
+                    ? 'Reset Filters'
+                    : 'Set Category Budgets'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )
         }
       />
 

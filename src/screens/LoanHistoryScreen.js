@@ -10,6 +10,7 @@ import {
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { getLoanPayments } from '../services/loans';
 import Card from '../components/Card';
+import ScreenListLoader from '../components/ScreenListLoader';
 import { useTheme } from '../context/ThemeContext';
 import { Colors } from '../components/Theme';
 
@@ -52,21 +53,30 @@ export default function LoanHistoryScreen({ route }) {
   const loanId = route?.params?.id;
   const [payments, setPayments] = useState([]);
   const [query, setQuery] = useState('');
+  const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(true);
 
   useEffect(() => {
     let mounted = true;
     (async () => {
-      if (!loanId) return;
-      const rows = await getLoanPayments(
-        loanId,
-        PAGE_SIZE,
-        0
-      );
+      try {
+        if (!loanId) return;
+        const rows = await getLoanPayments(
+          loanId,
+          PAGE_SIZE,
+          0
+        );
 
-      if (mounted) {
-        setPayments(rows || []);
+        if (mounted) {
+          setPayments(rows || []);
+        }
+      } catch (e) {
+        console.warn('LoanHistoryScreen load error:', e);
+      } finally {
+        if (mounted) {
+          setLoading(false);
+        }
       }
     })();
     return () => {
@@ -463,30 +473,34 @@ export default function LoanHistoryScreen({ route }) {
           );
         }}
 
-        ListEmptyComponent={() => (
-          <View
-            style={styles.emptyContainer}
-          >
-            <MaterialCommunityIcons
-              name="history"
-              size={70}
-              color="#CBD5E1"
-            />
-
-            <Text
-              style={styles.emptyTitle}
+        ListEmptyComponent={() =>
+          loading ? (
+            <ScreenListLoader message="Loading payment history..." />
+          ) : (
+            <View
+              style={styles.emptyContainer}
             >
-              No Payment History
-            </Text>
+              <MaterialCommunityIcons
+                name="history"
+                size={70}
+                color="#CBD5E1"
+              />
 
-            <Text
-              style={styles.emptySubtitle}
-            >
-              Payments recorded for this
-              loan will appear here.
-            </Text>
-          </View>
-        )}
+              <Text
+                style={styles.emptyTitle}
+              >
+                No Payment History
+              </Text>
+
+              <Text
+                style={styles.emptySubtitle}
+              >
+                Payments recorded for this
+                loan will appear here.
+              </Text>
+            </View>
+          )
+        }
       />
     </View>
   );

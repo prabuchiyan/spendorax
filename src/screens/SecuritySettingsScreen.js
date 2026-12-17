@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { View, StyleSheet, ScrollView, Alert } from 'react-native';
 import { List, Switch, Divider, Button, Portal, Dialog, TextInput, Text } from 'react-native-paper';
 import { useTheme } from '../context/ThemeContext';
@@ -12,6 +12,7 @@ import {
   isBiometricSupported,
   isSecuritySupported
 } from '../services/authService';
+import ScreenListLoader from '../components/ScreenListLoader';
 
 export default function SecuritySettingsScreen() {
   const { isDarkMode, theme } = useTheme();
@@ -23,6 +24,8 @@ export default function SecuritySettingsScreen() {
   const [hasPasscodeSet, setHasPasscodeSet] = useState(false);
   const [biometricAvailable, setBiometricAvailable] = useState(false);
   const [isSupported, setIsSupported] = useState(true);
+  const [loadingSettings, setLoadingSettings] = useState(true);
+  const mountedRef = useRef(true);
 
   const [setupDialogVisible, setSetupDialogVisible] = useState(false);
   const [newPasscode, setNewPasscode] = useState('');
@@ -35,22 +38,34 @@ export default function SecuritySettingsScreen() {
   const [pendingAction, setPendingAction] = useState(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     loadSettings();
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   const loadSettings = async () => {
-    if (!isSecuritySupported()) {
-      setIsSupported(false);
-      return;
+    try {
+      if (!isSecuritySupported()) {
+        if (mountedRef.current) setIsSupported(false);
+        return;
+      }
+      const currentSettings = await getSecuritySettings();
+      if (mountedRef.current) setSettings(currentSettings);
+
+      const isPasscodeSet = await hasPasscode();
+      if (mountedRef.current) setHasPasscodeSet(isPasscodeSet);
+
+      const bioAvailable = await isBiometricSupported();
+      if (mountedRef.current) setBiometricAvailable(bioAvailable);
+    } catch (e) {
+      console.warn('SecuritySettingsScreen load error:', e);
+    } finally {
+      if (mountedRef.current) {
+        setLoadingSettings(false);
+      }
     }
-    const currentSettings = await getSecuritySettings();
-    setSettings(currentSettings);
-
-    const isPasscodeSet = await hasPasscode();
-    setHasPasscodeSet(isPasscodeSet);
-
-    const bioAvailable = await isBiometricSupported();
-    setBiometricAvailable(bioAvailable);
   };
 
   const updateSetting = async (key, value) => {
@@ -137,6 +152,19 @@ export default function SecuritySettingsScreen() {
         <Text style={styles.unsupportedText}>
           Security features are not supported on this platform.
         </Text>
+      </View>
+    );
+  }
+
+  if (loadingSettings) {
+    return (
+      <View
+        style={[
+          styles.container,
+          { backgroundColor: theme.bg, justifyContent: 'center', padding: 16 },
+        ]}
+      >
+        <ScreenListLoader message="Loading security settings..." count={2} compact />
       </View>
     );
   }

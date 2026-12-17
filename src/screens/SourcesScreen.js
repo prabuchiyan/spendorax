@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import {
   View,
@@ -7,8 +7,8 @@ import {
   ScrollView,
   FlatList,
   TouchableOpacity,
+  RefreshControl,
   StyleSheet,
-  InteractionManager,
   Platform,
 } from 'react-native';
 import { MaterialCommunityIcons, Feather } from '@expo/vector-icons';
@@ -18,6 +18,7 @@ import CommonBottomSheetModal from '../components/CommonBottomSheetModal';
 import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 import CurrencyText from '../components/CurrencyText';
 import ContextualFAB from '../components/ContextualFAB';
+import ScreenListLoader from '../components/ScreenListLoader';
 import { useTheme } from '../context/ThemeContext';
 import { useBalanceVisibility } from '../context/BalanceVisibilityContext';
 import { useAppDispatch, useSourcesList } from '../redux/hooks';
@@ -49,6 +50,17 @@ export default function SourcesScreen({ navigation }) {
   );
 
   const [confirmVisible, setConfirmVisible] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(items.length === 0);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [confirmTargetId, setConfirmTargetId] = useState(null);
   const [actionSheetItem, setActionSheetItem] = useState(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -124,11 +136,14 @@ export default function SourcesScreen({ navigation }) {
   }, [isDarkMode, theme]);
 
   const load = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     try {
       const [sources, balanceMap] = await Promise.all([
         getSources(true),
         getSourceTransactionBalances(),
       ]);
+
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
 
       const updated = (sources || []).map((s) => {
         const id = String(s.id);
@@ -142,22 +157,24 @@ export default function SourcesScreen({ navigation }) {
       dispatch(setSources(updated));
     } catch (e) {
       console.warn('SourcesScreen load error:', e);
+    } finally {
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setInitialLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, [dispatch]);
 
   useFocusEffect(
     useCallback(() => {
-      let active = true;
-      InteractionManager.runAfterInteractions(() => {
-        if (active) {
-          load();
-        }
-      });
-      return () => {
-        active = false;
-      };
+      load();
     }, [load])
   );
+
+  const handleRefresh = useCallback(() => {
+    setIsRefreshing(true);
+    load();
+  }, [load]);
 
   const summary = useMemo(() => {
     return items.reduce(
@@ -590,59 +607,71 @@ export default function SourcesScreen({ navigation }) {
         keyExtractor={(item) => String(item.id)}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={handleRefresh}
+            tintColor={palette.primary}
+            colors={[palette.primary]}
+          />
+        }
         ListHeaderComponent={listHeader}
         contentContainerStyle={[
           styles.listContent,
           filteredItems.length === 0 && styles.emptyListContent,
         ]}
         ListEmptyComponent={
-          <View
-            style={[
-              styles.emptyStateCard,
-              {
-                backgroundColor: palette.cardBg,
-                borderColor: palette.cardBorder,
-              },
-            ]}
-          >
-            <View style={[styles.emptyIconCircle, { backgroundColor: palette.surfaceSubtle }]}>
-              <MaterialCommunityIcons
-                name="wallet-outline"
-                size={34}
-                color={palette.textMuted}
-              />
+          initialLoading && filteredItems.length === 0 ? (
+            <ScreenListLoader message="Loading accounts..." />
+          ) : (
+            <View
+              style={[
+                styles.emptyStateCard,
+                {
+                  backgroundColor: palette.cardBg,
+                  borderColor: palette.cardBorder,
+                },
+              ]}
+            >
+              <View style={[styles.emptyIconCircle, { backgroundColor: palette.surfaceSubtle }]}>
+                <MaterialCommunityIcons
+                  name="wallet-outline"
+                  size={34}
+                  color={palette.textMuted}
+                />
+              </View>
+              <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
+                No accounts found
+              </Text>
+              <Text style={[styles.emptySubtitle, { color: palette.textSecondary }]}>
+                {searchQuery
+                  ? `No account matches "${searchQuery}"`
+                  : balanceFilter !== 'all'
+                    ? `No ${balanceFilter} accounts right now`
+                    : 'Tap + to add your first bank, cash, or wallet source'}
+              </Text>
+              {(searchQuery.length > 0 || balanceFilter !== 'all') && (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  onPress={() => {
+                    setSearchQuery('');
+                    setBalanceFilter('all');
+                  }}
+                  style={[
+                    styles.resetFilterBtn,
+                    {
+                      backgroundColor: palette.primarySoft,
+                      borderColor: palette.primaryBorder,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.resetFilterText, { color: palette.primaryText }]}>
+                    Show all accounts
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
-            <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
-              No accounts found
-            </Text>
-            <Text style={[styles.emptySubtitle, { color: palette.textSecondary }]}>
-              {searchQuery
-                ? `No account matches "${searchQuery}"`
-                : balanceFilter !== 'all'
-                  ? `No ${balanceFilter} accounts right now`
-                  : 'Tap + to add your first bank, cash, or wallet source'}
-            </Text>
-            {(searchQuery.length > 0 || balanceFilter !== 'all') && (
-              <TouchableOpacity
-                activeOpacity={0.8}
-                onPress={() => {
-                  setSearchQuery('');
-                  setBalanceFilter('all');
-                }}
-                style={[
-                  styles.resetFilterBtn,
-                  {
-                    backgroundColor: palette.primarySoft,
-                    borderColor: palette.primaryBorder,
-                  },
-                ]}
-              >
-                <Text style={[styles.resetFilterText, { color: palette.primaryText }]}>
-                  Show all accounts
-                </Text>
-              </TouchableOpacity>
-            )}
-          </View>
+          )
         }
         initialNumToRender={12}
         windowSize={10}

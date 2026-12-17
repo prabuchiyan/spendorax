@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback, useEffect } from 'react';
+import React, { useState, useMemo, useCallback, useEffect, useRef } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import {
   View,
@@ -7,8 +7,8 @@ import {
   ScrollView,
   FlatList,
   TouchableOpacity,
+  RefreshControl,
   StyleSheet,
-  InteractionManager,
   Platform,
 } from 'react-native';
 import { MaterialCommunityIcons, Feather } from '@expo/vector-icons';
@@ -17,6 +17,7 @@ import { getCategoryAndSourceUsage } from '../services/transactions';
 import CommonBottomSheetModal from '../components/CommonBottomSheetModal';
 import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 import ContextualFAB from '../components/ContextualFAB';
+import ScreenListLoader from '../components/ScreenListLoader';
 import { useTheme } from '../context/ThemeContext';
 import { useCategories, useAppDispatch } from '../redux/hooks';
 import { setCategories, setCategoriesMap } from '../redux/slices/categorySlice';
@@ -40,6 +41,17 @@ export default function CategoriesScreen({ route, navigation }) {
   const items = reduxItems || [];
 
   const [usageMap, setUsageMap] = useState({});
+  const [initialLoading, setInitialLoading] = useState(items.length === 0);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [confirmVisible, setConfirmVisible] = useState(false);
   const [confirmTargetItem, setConfirmTargetItem] = useState(null);
   const [actionSheetItem, setActionSheetItem] = useState(null);
@@ -126,11 +138,14 @@ export default function CategoriesScreen({ route, navigation }) {
   );
 
   const load = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     try {
       const [rows, usage] = await Promise.all([
         getCategories(true),
         getCategoryAndSourceUsage(1).catch(() => ({ categoryCount: {} })),
       ]);
+
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
 
       const safeRows = rows || [];
       dispatch(setCategories(safeRows));
@@ -143,22 +158,24 @@ export default function CategoriesScreen({ route, navigation }) {
       setUsageMap(usage?.categoryCount || {});
     } catch (e) {
       console.warn('CategoriesScreen load error:', e);
+    } finally {
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setInitialLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, [dispatch]);
 
   useFocusEffect(
     useCallback(() => {
-      let active = true;
-      InteractionManager.runAfterInteractions(() => {
-        if (active) {
-          load();
-        }
-      });
-      return () => {
-        active = false;
-      };
+      load();
     }, [load])
   );
+
+  const handleRefresh = useCallback(() => {
+    setIsRefreshing(true);
+    load();
+  }, [load]);
 
   // Support deep-link / param editId by opening CategoryCreate directly
   useEffect(() => {
@@ -651,59 +668,71 @@ export default function CategoriesScreen({ route, navigation }) {
         keyExtractor={(item) => String(item.id)}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={handleRefresh}
+            tintColor={palette.primary}
+            colors={[palette.primary]}
+          />
+        }
         ListHeaderComponent={listHeader}
         contentContainerStyle={[
           styles.listContent,
           filteredItems.length === 0 && styles.emptyListContent,
         ]}
         ListEmptyComponent={
-          <View
-            style={[
-              styles.emptyStateCard,
-              {
-                backgroundColor: palette.cardBg,
-                borderColor: palette.cardBorder,
-              },
-            ]}
-          >
-            <View style={[styles.emptyIconCircle, { backgroundColor: palette.surfaceSubtle }]}>
-              <MaterialCommunityIcons
-                name="tag-multiple-outline"
-                size={34}
-                color={palette.textMuted}
-              />
+          initialLoading && filteredItems.length === 0 ? (
+            <ScreenListLoader message="Loading categories..." />
+          ) : (
+            <View
+              style={[
+                styles.emptyStateCard,
+                {
+                  backgroundColor: palette.cardBg,
+                  borderColor: palette.cardBorder,
+                },
+              ]}
+            >
+              <View style={[styles.emptyIconCircle, { backgroundColor: palette.surfaceSubtle }]}>
+                <MaterialCommunityIcons
+                  name="tag-multiple-outline"
+                  size={34}
+                  color={palette.textMuted}
+                />
+              </View>
+              <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
+                No categories found
+              </Text>
+              <Text style={[styles.emptySubtitle, { color: palette.textSecondary }]}>
+                {searchQuery
+                  ? `No category matches "${searchQuery}"`
+                  : typeFilter !== 'all'
+                    ? `No ${typeFilter} categories found`
+                    : 'Tap + to add your first expense or income category'}
+              </Text>
+              {(searchQuery.length > 0 || typeFilter !== 'all') && (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  onPress={() => {
+                    setSearchQuery('');
+                    setTypeFilter('all');
+                  }}
+                  style={[
+                    styles.resetFilterBtn,
+                    {
+                      backgroundColor: palette.primarySoft,
+                      borderColor: palette.primaryBorder,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.resetFilterText, { color: palette.primaryText }]}>
+                    Show all categories
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
-            <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
-              No categories found
-            </Text>
-            <Text style={[styles.emptySubtitle, { color: palette.textSecondary }]}>
-              {searchQuery
-                ? `No category matches "${searchQuery}"`
-                : typeFilter !== 'all'
-                  ? `No ${typeFilter} categories found`
-                  : 'Tap + to add your first expense or income category'}
-            </Text>
-            {(searchQuery.length > 0 || typeFilter !== 'all') && (
-              <TouchableOpacity
-                activeOpacity={0.8}
-                onPress={() => {
-                  setSearchQuery('');
-                  setTypeFilter('all');
-                }}
-                style={[
-                  styles.resetFilterBtn,
-                  {
-                    backgroundColor: palette.primarySoft,
-                    borderColor: palette.primaryBorder,
-                  },
-                ]}
-              >
-                <Text style={[styles.resetFilterText, { color: palette.primaryText }]}>
-                  Show all categories
-                </Text>
-              </TouchableOpacity>
-            )}
-          </View>
+          )
         }
         initialNumToRender={15}
         windowSize={10}

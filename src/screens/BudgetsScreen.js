@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
 import {
   View,
@@ -7,8 +7,8 @@ import {
   ScrollView,
   FlatList,
   TouchableOpacity,
+  RefreshControl,
   StyleSheet,
-  InteractionManager,
   Platform,
 } from 'react-native';
 import { Snackbar } from 'react-native-paper';
@@ -28,6 +28,7 @@ import ResponsiveBottomSheet from '../components/ResponsiveBottomSheet';
 import ContextualFAB from '../components/ContextualFAB';
 import CopyBudgetModal from '../components/CopyBudgetModal';
 import CurrencyText from '../components/CurrencyText';
+import ScreenListLoader from '../components/ScreenListLoader';
 import { useTheme } from '../context/ThemeContext';
 import { useBalanceVisibility } from '../context/BalanceVisibilityContext';
 import { usePageLoader } from '../context/PageLoaderContext';
@@ -81,6 +82,18 @@ export default function BudgetsScreen({ navigation }) {
 
   const [tab, setTab] = useState('overall'); // 'overall' | 'category'
   const [limit, setLimit] = useState('');
+  const hasLoadedOnceRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [currentBudgetId, setCurrentBudgetId] = useState(null);
   const [selectedMonthDate, setSelectedMonthDate] = useState(new Date());
   const [availableMonths, setAvailableMonths] = useState([]);
@@ -218,6 +231,7 @@ export default function BudgetsScreen({ navigation }) {
   );
 
   const load = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     try {
       const liveMonthKey = getLocalMonthKey();
       const [rows, cats, budgets, availMonths] = await Promise.all([
@@ -226,6 +240,8 @@ export default function BudgetsScreen({ navigation }) {
         getCategoryBudgetSummary(selectedMonth, selectedYear),
         getAvailableBudgetMonths(),
       ]);
+
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
 
       const general = (rows || []).find((r) => r.category_id == null) || rows?.[0];
       if (general) {
@@ -258,6 +274,12 @@ export default function BudgetsScreen({ navigation }) {
       setAvailableMonths(dateList);
     } catch (error) {
       console.error('BudgetsScreen load error:', error);
+    } finally {
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        hasLoadedOnceRef.current = true;
+        setInitialLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, [dispatch, selectedMonth, selectedYear]);
 
@@ -270,16 +292,19 @@ export default function BudgetsScreen({ navigation }) {
         lastCurrentMonthKeyRef.current = liveMonthKey;
         setSelectedMonthDate(new Date(liveNow.getFullYear(), liveNow.getMonth(), 1));
       }
-      InteractionManager.runAfterInteractions(() => {
-        if (active) {
-          load();
-        }
-      });
+      if (active) {
+        load();
+      }
       return () => {
         active = false;
       };
     }, [load])
   );
+
+  const handleRefresh = useCallback(() => {
+    setIsRefreshing(true);
+    load();
+  }, [load]);
 
   const navigateTarget = useCallback(
     (screenName, params) => {
@@ -1217,8 +1242,24 @@ export default function BudgetsScreen({ navigation }) {
         <ScrollView
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
+          refreshControl={
+            <RefreshControl
+              refreshing={isRefreshing}
+              onRefresh={handleRefresh}
+              tintColor={palette.positive}
+              colors={[palette.positive]}
+            />
+          }
           contentContainerStyle={styles.overallScrollContent}
         >
+          {initialLoading && !limit && (
+            <ScreenListLoader
+              message="Loading overall budget..."
+              count={0}
+              compact
+              style={{ marginBottom: 12 }}
+            />
+          )}
           {/* Overall Monthly Budget Hero Card */}
           <View
             style={[
@@ -1394,59 +1435,71 @@ export default function BudgetsScreen({ navigation }) {
           keyExtractor={(item) => String(item.id)}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
+          refreshControl={
+            <RefreshControl
+              refreshing={isRefreshing}
+              onRefresh={handleRefresh}
+              tintColor={palette.positive}
+              colors={[palette.positive]}
+            />
+          }
           ListHeaderComponent={categoryListHeader}
           contentContainerStyle={[
             styles.listContent,
             filteredBudgets.length === 0 && styles.emptyListContent,
           ]}
           ListEmptyComponent={
-            <View
-              style={[
-                styles.emptyStateCard,
-                {
-                  backgroundColor: palette.cardBg,
-                  borderColor: palette.cardBorder,
-                },
-              ]}
-            >
-              <View style={[styles.emptyIconCircle, { backgroundColor: palette.positiveBg }]}>
-                <MaterialCommunityIcons
-                  name="target"
-                  size={34}
-                  color={palette.positive}
-                />
+            initialLoading && categoryBudgets.length === 0 ? (
+              <ScreenListLoader message="Loading category budgets..." />
+            ) : (
+              <View
+                style={[
+                  styles.emptyStateCard,
+                  {
+                    backgroundColor: palette.cardBg,
+                    borderColor: palette.cardBorder,
+                  },
+                ]}
+              >
+                <View style={[styles.emptyIconCircle, { backgroundColor: palette.positiveBg }]}>
+                  <MaterialCommunityIcons
+                    name="target"
+                    size={34}
+                    color={palette.positive}
+                  />
+                </View>
+                <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
+                  {categoryBudgets.length === 0 ? 'No category budgets yet' : 'No matching budgets'}
+                </Text>
+                <Text style={[styles.emptySubtitle, { color: palette.textSecondary }]}>
+                  {searchQuery
+                    ? `No budgeted category matches "${searchQuery}"`
+                    : statusFilter !== 'all'
+                      ? 'No category budgets match the selected status filter.'
+                      : 'Create spending limits for individual categories to track where your money goes.'}
+                </Text>
+                {(searchQuery.length > 0 || statusFilter !== 'all') && (
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => {
+                      setSearchQuery('');
+                      setStatusFilter('all');
+                    }}
+                    style={[
+                      styles.resetFilterBtn,
+                      {
+                        backgroundColor: palette.primarySoft,
+                        borderColor: palette.primaryBorder,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.resetFilterText, { color: palette.primaryText }]}>
+                      Show all budgets
+                    </Text>
+                  </TouchableOpacity>
+                )}
               </View>
-              <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
-                {categoryBudgets.length === 0 ? 'No category budgets yet' : 'No matching budgets'}
-              </Text>
-              <Text style={[styles.emptySubtitle, { color: palette.textSecondary }]}>
-                {searchQuery
-                  ? `No budgeted category matches "${searchQuery}"`
-                  : statusFilter !== 'all'
-                    ? 'No category budgets match the selected status filter.'
-                    : 'Create spending limits for individual categories to track where your money goes.'}
-              </Text>
-              {(searchQuery.length > 0 || statusFilter !== 'all') && (
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  onPress={() => {
-                    setSearchQuery('');
-                    setStatusFilter('all');
-                  }}
-                  style={[
-                    styles.resetFilterBtn,
-                    {
-                      backgroundColor: palette.primarySoft,
-                      borderColor: palette.primaryBorder,
-                    },
-                  ]}
-                >
-                  <Text style={[styles.resetFilterText, { color: palette.primaryText }]}>
-                    Show all budgets
-                  </Text>
-                </TouchableOpacity>
-              )}
-            </View>
+            )
           }
           initialNumToRender={12}
           windowSize={10}

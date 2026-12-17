@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useMemo } from "react";
+import React, { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import {
   View,
   Text,
@@ -6,6 +6,7 @@ import {
   ScrollView,
   FlatList,
   TouchableOpacity,
+  RefreshControl,
   StyleSheet,
   Platform,
 } from "react-native";
@@ -20,6 +21,7 @@ import CommonBottomSheetModal from "../components/CommonBottomSheetModal";
 import ResponsiveBottomSheet from "../components/ResponsiveBottomSheet";
 import ContextualFAB from "../components/ContextualFAB";
 import CurrencyText from "../components/CurrencyText";
+import ScreenListLoader from "../components/ScreenListLoader";
 import { formatAmount, formatCompactAmount } from "../utils/numberUtils";
 import { useAppDispatch, useCreditCards } from "../redux/hooks";
 import { setCreditCards } from "../redux/slices/creditCardSlice";
@@ -44,6 +46,17 @@ export default function CreditCardsScreen({ navigation }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [sortMode, setSortMode] = useState("default");
   const [isDeletingCard, setIsDeletingCard] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(cards.length === 0);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const { balanceVisible, toggleBalance } = useBalanceVisibility();
 
@@ -117,11 +130,18 @@ export default function CreditCardsScreen({ navigation }) {
   }, [isDarkMode, theme]);
 
   const load = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     try {
       const items = await getCreditCards(true);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       dispatch(setCreditCards(items || []));
     } catch (e) {
       console.warn("CreditCardsScreen load error:", e);
+    } finally {
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setInitialLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, [dispatch]);
 
@@ -130,6 +150,11 @@ export default function CreditCardsScreen({ navigation }) {
       load();
     }, [load])
   );
+
+  const handleRefresh = useCallback(() => {
+    setIsRefreshing(true);
+    load();
+  }, [load]);
 
   const handleDelete = async () => {
     if (confirmTargetId && !isDeletingCard) {
@@ -682,70 +707,82 @@ export default function CreditCardsScreen({ navigation }) {
         keyExtractor={(item) => String(item.id)}
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={handleRefresh}
+            tintColor={palette.primary}
+            colors={[palette.primary]}
+          />
+        }
         ListHeaderComponent={listHeader}
         contentContainerStyle={[
           styles.listContent,
           filteredCards.length === 0 && styles.emptyListContent,
         ]}
         ListEmptyComponent={
-          <View
-            style={[
-              styles.emptyStateCard,
-              {
-                backgroundColor: palette.cardBg,
-                borderColor: palette.cardBorder,
-              },
-            ]}
-          >
-            <View style={[styles.emptyIconCircle, { backgroundColor: palette.surfaceSubtle }]}>
-              <MaterialCommunityIcons
-                name="credit-card-outline"
-                size={34}
-                color={palette.textMuted}
-              />
+          initialLoading && filteredCards.length === 0 ? (
+            <ScreenListLoader message="Loading credit cards..." />
+          ) : (
+            <View
+              style={[
+                styles.emptyStateCard,
+                {
+                  backgroundColor: palette.cardBg,
+                  borderColor: palette.cardBorder,
+                },
+              ]}
+            >
+              <View style={[styles.emptyIconCircle, { backgroundColor: palette.surfaceSubtle }]}>
+                <MaterialCommunityIcons
+                  name="credit-card-outline"
+                  size={34}
+                  color={palette.textMuted}
+                />
+              </View>
+              <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
+                {searchQuery ? "No matching cards" : "No credit cards added yet"}
+              </Text>
+              <Text style={[styles.emptySubtitle, { color: palette.textSecondary }]}>
+                {searchQuery
+                  ? `No card matches "${searchQuery}"`
+                  : "Track limits, utilization, and monthly statements cleanly in one place"}
+              </Text>
+              {searchQuery ? (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  onPress={() => setSearchQuery("")}
+                  style={[
+                    styles.emptyActionBtn,
+                    {
+                      backgroundColor: palette.primarySoft,
+                      borderColor: palette.primaryBorder,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.emptyActionText, { color: palette.primaryText }]}>
+                    Clear Search
+                  </Text>
+                </TouchableOpacity>
+              ) : (
+                <TouchableOpacity
+                  activeOpacity={0.85}
+                  onPress={() => navigation.navigate("CreditCardCreate")}
+                  style={[
+                    styles.emptyActionBtn,
+                    {
+                      backgroundColor: palette.primary,
+                      borderColor: palette.primary,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.emptyActionText, { color: "#FFFFFF" }]}>
+                    + Add Credit Card
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
-            <Text style={[styles.emptyTitle, { color: palette.textPrimary }]}>
-              {searchQuery ? "No matching cards" : "No credit cards added yet"}
-            </Text>
-            <Text style={[styles.emptySubtitle, { color: palette.textSecondary }]}>
-              {searchQuery
-                ? `No card matches "${searchQuery}"`
-                : "Track limits, utilization, and monthly statements cleanly in one place"}
-            </Text>
-            {searchQuery ? (
-              <TouchableOpacity
-                activeOpacity={0.8}
-                onPress={() => setSearchQuery("")}
-                style={[
-                  styles.emptyActionBtn,
-                  {
-                    backgroundColor: palette.primarySoft,
-                    borderColor: palette.primaryBorder,
-                  },
-                ]}
-              >
-                <Text style={[styles.emptyActionText, { color: palette.primaryText }]}>
-                  Clear Search
-                </Text>
-              </TouchableOpacity>
-            ) : (
-              <TouchableOpacity
-                activeOpacity={0.85}
-                onPress={() => navigation.navigate("CreditCardCreate")}
-                style={[
-                  styles.emptyActionBtn,
-                  {
-                    backgroundColor: palette.primary,
-                    borderColor: palette.primary,
-                  },
-                ]}
-              >
-                <Text style={[styles.emptyActionText, { color: "#FFFFFF" }]}>
-                  + Add Credit Card
-                </Text>
-              </TouchableOpacity>
-            )}
-          </View>
+          )
         }
         renderItem={renderCardItem}
       />

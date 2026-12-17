@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   View,
   FlatList,
+  RefreshControl,
   TouchableOpacity,
   Text,
   TextInput,
@@ -11,6 +12,7 @@ import {
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { getLoans } from "../services/loans";
 import LoanCard from "../components/LoanCard";
+import ScreenListLoader from "../components/ScreenListLoader";
 import { useTheme } from '../context/ThemeContext';
 import { Colors } from "../components/Theme";
 import { useAppDispatch, useLoans } from '../redux/hooks';
@@ -35,12 +37,38 @@ export default function LoanListScreen({ navigation, route }) {
 
   const hasLoadedRef = useRef(false);
   const dirtyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const [initialLoading, setInitialLoading] = useState(loans.length === 0);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   async function load() {
     hasLoadedRef.current = true;
     dirtyRef.current = false;
-    const data = await getLoans();
-    dispatch(setLoans(data));
+    try {
+      const data = await getLoans();
+      if (mountedRef.current) {
+        dispatch(setLoans(data || []));
+      }
+    } catch (e) {
+      console.warn("LoanListScreen load error:", e);
+    } finally {
+      if (mountedRef.current) {
+        setInitialLoading(false);
+        setIsRefreshing(false);
+      }
+    }
+  }
+
+  function handleRefresh() {
+    setIsRefreshing(true);
+    load();
   }
 
   // Handle incoming route params (e.g. from Dashboard or Drawer) without resetting on normal focus
@@ -245,6 +273,14 @@ export default function LoanListScreen({ navigation, route }) {
       <FlatList
         data={filtered}
         keyExtractor={(i) => String(i.id)}
+        refreshControl={
+          <RefreshControl
+            refreshing={isRefreshing}
+            onRefresh={handleRefresh}
+            tintColor={theme.primary || Colors.primary}
+            colors={[theme.primary || Colors.primary]}
+          />
+        }
         ListHeaderComponent={
           <>
             {/* Summary Chips */}
@@ -568,38 +604,42 @@ export default function LoanListScreen({ navigation, route }) {
         )}
         ItemSeparatorComponent={() => <View style={{ height: 12 }} />}
         ListEmptyComponent={
-          <View
-            style={{
-              alignItems: "center",
-              marginTop: 80,
-            }}
-          >
-            <MaterialCommunityIcons
-              name="bank-off-outline"
-              size={60}
-              color="#CBD5E1"
-            />
-
-            <Text
+          initialLoading && loans.length === 0 ? (
+            <ScreenListLoader message="Loading loans..." />
+          ) : (
+            <View
               style={{
-                marginTop: 16,
-                fontSize: 18,
-                fontWeight: "700",
-                color: theme.textPrimary,
+                alignItems: "center",
+                marginTop: 80,
               }}
             >
-              No loans found
-            </Text>
+              <MaterialCommunityIcons
+                name="bank-off-outline"
+                size={60}
+                color="#CBD5E1"
+              />
 
-            <Text
-              style={{
-                color: theme.textSecondary,
-                marginTop: 6,
-              }}
-            >
-              Add a loan to start tracking.
-            </Text>
-          </View>
+              <Text
+                style={{
+                  marginTop: 16,
+                  fontSize: 18,
+                  fontWeight: "700",
+                  color: theme.textPrimary,
+                }}
+              >
+                No loans found
+              </Text>
+
+              <Text
+                style={{
+                  color: theme.textSecondary,
+                  marginTop: 6,
+                }}
+              >
+                Add a loan to start tracking.
+              </Text>
+            </View>
+          )
         }
         contentContainerStyle={{
           padding: 16,
