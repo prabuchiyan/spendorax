@@ -6,16 +6,19 @@ const babel = require('@babel/core');
 console.log('Testing BillsScreen, BillSummaryBar, BillCard & BillCalendarView Redesign...');
 
 const screenPath = path.resolve(__dirname, '../src/screens/BillsScreen.js');
+const pageLoaderPath = path.resolve(__dirname, '../src/components/PageLoader.js');
 const summaryPath = path.resolve(__dirname, '../src/components/BillSummaryBar.js');
 const cardPath = path.resolve(__dirname, '../src/components/BillCard.js');
 const calPath = path.resolve(__dirname, '../src/components/BillCalendarView.js');
 
 assert(fs.existsSync(screenPath), 'BillsScreen.js must exist');
+assert(fs.existsSync(pageLoaderPath), 'PageLoader.js must exist');
 assert(fs.existsSync(summaryPath), 'BillSummaryBar.js must exist');
 assert(fs.existsSync(cardPath), 'BillCard.js must exist');
 assert(fs.existsSync(calPath), 'BillCalendarView.js must exist');
 
 const screenContent = fs.readFileSync(screenPath, 'utf8');
+const pageLoaderContent = fs.readFileSync(pageLoaderPath, 'utf8');
 const summaryContent = fs.readFileSync(summaryPath, 'utf8');
 const cardContent = fs.readFileSync(cardPath, 'utf8');
 const calContent = fs.readFileSync(calPath, 'utf8');
@@ -71,6 +74,19 @@ assert(
     screenContent.includes('!initialLoading') &&
     screenContent.includes('RefreshControl'),
   'BillsScreen must suppress premature empty-state flash during initial load and support pull-to-refresh'
+);
+assert(
+  !screenContent.includes('InteractionManager.runAfterInteractions'),
+  'BillsScreen must invoke load directly on focus instead of blocking behind InteractionManager while PageLoader animates'
+);
+const compiledPageLoader = babel.transformSync(pageLoaderContent, {
+  presets: ['babel-preset-expo'],
+  filename: pageLoaderPath,
+});
+assert(compiledPageLoader && compiledPageLoader.code, 'PageLoader.js must compile cleanly with Babel');
+assert(
+  pageLoaderContent.includes('isInteraction: false'),
+  'PageLoader pulse loop must set isInteraction: false so it never blocks InteractionManager anywhere in the app'
 );
 
 console.log('✓ All BillsScreen Redesign tests passed successfully!');

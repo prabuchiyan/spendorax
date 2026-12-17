@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useState, useRef } from 'react';
 import {
   ActivityIndicator,
   View,
@@ -11,7 +11,6 @@ import {
   RefreshControl,
   Alert,
   StyleSheet,
-  InteractionManager,
   Platform,
 } from 'react-native';
 import { useFocusEffect } from '@react-navigation/native';
@@ -124,9 +123,17 @@ export default function BillsScreen({ navigation }) {
   const [linkTarget, setLinkTarget] = useState(null);
 
   const scrollRef = useRef(null);
+  const mountedRef = useRef(true);
   const hasLoadedOnceRef = useRef(false);
   const loaderShownRef = useRef(false);
   const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const startLoader = useCallback(() => {
     if (!loaderShownRef.current) {
@@ -266,7 +273,7 @@ export default function BillsScreen({ navigation }) {
           }
         }
 
-        if (reqSeq !== loadSeqRef.current) return;
+        if (reqSeq !== loadSeqRef.current || !mountedRef.current) return;
 
         const safeCats = Array.isArray(cats) ? cats : [];
         const cmap = {};
@@ -283,7 +290,7 @@ export default function BillsScreen({ navigation }) {
       } catch (e) {
         console.warn('BillsScreen load error:', e);
       } finally {
-        if (reqSeq === loadSeqRef.current) {
+        if (mountedRef.current && reqSeq === loadSeqRef.current) {
           hasLoadedOnceRef.current = true;
           setInitialLoading(false);
           setIsRefreshing(false);
@@ -296,26 +303,16 @@ export default function BillsScreen({ navigation }) {
 
   useFocusEffect(
     useCallback(() => {
-      let active = true;
       const isFirstLoad = !hasLoadedOnceRef.current;
-
       if (isFirstLoad) {
         setInitialLoading(true);
-        startLoader();
       }
-
-      const task = InteractionManager.runAfterInteractions(() => {
-        if (active) {
-          load({ showFullLoader: isFirstLoad });
-        }
-      });
+      load({ showFullLoader: isFirstLoad });
 
       return () => {
-        active = false;
-        task?.cancel?.();
         stopLoader();
       };
-    }, [load, startLoader, stopLoader])
+    }, [load, stopLoader])
   );
 
   const filteredItems = useMemo(() => {
