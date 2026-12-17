@@ -12,7 +12,7 @@ import {
 } from "react-native";
 import { useFocusEffect } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { getAllCreditCardStatements, updateCreditCardStatement } from "../services/creditCards";
+import { getAllCreditCardStatements } from "../services/creditCards";
 import { regenerateCreditCardStatement, runCreditCardStatementScheduler } from "../services/creditCardScheduler";
 import { MaterialCommunityIcons, Feather } from "@expo/vector-icons";
 import { useAppDispatch, useCreditCardStatements } from "../redux/hooks";
@@ -21,12 +21,7 @@ import { formatCurrency } from "../utils/numberUtils";
 import { useTheme } from "../context/ThemeContext";
 import { useBalanceVisibility } from "../context/BalanceVisibilityContext";
 import { getReadableColor, getSoftTint } from "../utils/budgetDashboardUtils";
-import {
-  formatStatementDateLabel,
-  parseLocalDateOnly,
-  toLocalDateKey,
-} from "../utils/creditCardFormUtils";
-import MuiDateTimePicker from "../components/MuiDateTimePicker";
+import { formatStatementDateLabel } from "../utils/creditCardFormUtils";
 import CommonBottomSheetModal from "../components/CommonBottomSheetModal";
 
 function formatDate(value) {
@@ -54,9 +49,6 @@ export default function CreditCardStatementsScreen({ route, navigation }) {
   const [regenerateTarget, setRegenerateTarget] = useState(null);
   const [regenerating, setRegenerating] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [datePickerTarget, setDatePickerTarget] = useState(null);
-  const [datePickerVisible, setDatePickerVisible] = useState(false);
-  const [updatingDate, setUpdatingDate] = useState(false);
   const [filterMode, setFilterMode] = useState("all");
 
   const isWide = windowWidth >= 680;
@@ -197,32 +189,6 @@ export default function CreditCardStatementsScreen({ route, navigation }) {
     }
   };
 
-  const handleOpenDatePicker = (statement) => {
-    setDatePickerTarget(statement);
-    setDatePickerVisible(true);
-  };
-
-  const handleSelectStatementDate = async (newDate) => {
-    if (!datePickerTarget || !newDate || updatingDate) return;
-    try {
-      setUpdatingDate(true);
-      setDatePickerVisible(false);
-      const newDateStr = toLocalDateKey(newDate);
-      if (!newDateStr) return;
-      await updateCreditCardStatement(datePickerTarget.id, {
-        statement_date: newDateStr,
-      });
-      await load();
-      Alert.alert("Success", "Statement date updated successfully.");
-    } catch (err) {
-      console.error("[CreditCardStatements] Update date error:", err);
-      Alert.alert("Error", err?.message || "Failed to update statement date.");
-    } finally {
-      setUpdatingDate(false);
-      setDatePickerTarget(null);
-    }
-  };
-
   const handleRegenerateStatement = useCallback((statement) => {
     setRegenerateTarget(statement);
   }, []);
@@ -297,11 +263,6 @@ export default function CreditCardStatementsScreen({ route, navigation }) {
     if (filterMode === "paid") return statements.filter((s) => isStatementPaid(s));
     return statements;
   }, [statements, filterMode]);
-
-  const pickerInitialDate = useMemo(
-    () => parseLocalDateOnly(datePickerTarget?.statement_date) || new Date(),
-    [datePickerTarget?.statement_date]
-  );
 
   const maskOrCurrency = (amount) => (balanceVisible ? formatCurrency(amount) : "••••••");
 
@@ -536,24 +497,9 @@ export default function CreditCardStatementsScreen({ route, navigation }) {
                       <Text numberOfLines={1} style={[styles.cardName, { color: palette.textPrimary }]}>
                         {item.card_name || "Credit Card"}
                       </Text>
-                      <TouchableOpacity
-                        activeOpacity={0.7}
-                        onPress={(e) => {
-                          e?.stopPropagation?.();
-                          handleOpenDatePicker(item);
-                        }}
-                        style={styles.cardDateBtn}
-                      >
-                        <Text numberOfLines={1} style={[styles.cardDate, { color: palette.textSecondary }]}>
-                          Generated on {formatDate(item.statement_date)}
-                        </Text>
-                        <MaterialCommunityIcons
-                          name="pencil"
-                          size={12}
-                          color={palette.primaryText}
-                          style={{ marginLeft: 4 }}
-                        />
-                      </TouchableOpacity>
+                      <Text numberOfLines={1} style={[styles.cardDate, { color: palette.textSecondary }]}>
+                        Generated on {formatDate(item.statement_date)}
+                      </Text>
                     </View>
                   </View>
 
@@ -662,43 +608,23 @@ export default function CreditCardStatementsScreen({ route, navigation }) {
                       : "Tap card for breakdown"}
                   </Text>
 
-                  <View style={styles.footerActions}>
-                    <TouchableOpacity
-                      activeOpacity={0.75}
-                      style={[
-                        styles.editDateBtn,
-                        {
-                          backgroundColor: palette.primarySoft,
-                          borderColor: palette.primaryBorder,
-                        },
-                      ]}
-                      onPress={(e) => {
-                        e?.stopPropagation?.();
-                        handleOpenDatePicker(item);
-                      }}
-                    >
-                      <MaterialCommunityIcons name="calendar-edit" size={14} color={palette.primaryText} />
-                      <Text style={[styles.actionBtnText, { color: palette.primaryText }]}>Date</Text>
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      activeOpacity={0.75}
-                      style={[
-                        styles.regenerateBtn,
-                        {
-                          backgroundColor: palette.surfaceSubtle,
-                          borderColor: palette.cardBorder,
-                        },
-                      ]}
-                      onPress={(e) => {
-                        e?.stopPropagation?.();
-                        handleRegenerateStatement(item);
-                      }}
-                    >
-                      <Feather name="refresh-cw" size={13} color={palette.textSecondary} />
-                      <Text style={[styles.actionBtnText, { color: palette.textSecondary }]}>Sync</Text>
-                    </TouchableOpacity>
-                  </View>
+                  <TouchableOpacity
+                    activeOpacity={0.75}
+                    style={[
+                      styles.regenerateBtn,
+                      {
+                        backgroundColor: palette.surfaceSubtle,
+                        borderColor: palette.cardBorder,
+                      },
+                    ]}
+                    onPress={(e) => {
+                      e?.stopPropagation?.();
+                      handleRegenerateStatement(item);
+                    }}
+                  >
+                    <Feather name="refresh-cw" size={13} color={palette.textSecondary} />
+                    <Text style={[styles.actionBtnText, { color: palette.textSecondary }]}>Sync</Text>
+                  </TouchableOpacity>
                 </View>
               </TouchableOpacity>
             );
@@ -736,17 +662,6 @@ export default function CreditCardStatementsScreen({ route, navigation }) {
           if (!regenerating) setRegenerateTarget(null);
         }}
         onConfirm={confirmRegenerateStatement}
-      />
-
-      <MuiDateTimePicker
-        visible={datePickerVisible}
-        initialDate={pickerInitialDate}
-        hideTime={true}
-        onClose={() => {
-          setDatePickerVisible(false);
-          setDatePickerTarget(null);
-        }}
-        onSelect={handleSelectStatementDate}
       />
     </View>
   );
@@ -964,15 +879,10 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: "800",
   },
-  cardDateBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    marginTop: 2,
-  },
   cardDate: {
     fontSize: 11.5,
     fontWeight: "500",
-    flexShrink: 1,
+    marginTop: 2,
   },
   statusBadge: {
     flexDirection: "row",
@@ -1064,21 +974,6 @@ const styles = StyleSheet.create({
     fontWeight: "600",
     flex: 1,
   },
-  footerActions: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    flexShrink: 0,
-  },
-  editDateBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
   regenerateBtn: {
     flexDirection: "row",
     alignItems: "center",
@@ -1087,6 +982,7 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     borderRadius: 999,
     borderWidth: 1,
+    flexShrink: 0,
   },
   actionBtnText: {
     fontSize: 12,

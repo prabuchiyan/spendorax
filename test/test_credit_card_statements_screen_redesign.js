@@ -67,21 +67,30 @@ assert(
   'Statement card footer must separate balances from actions across two rows so large amounts never wrap mid-digit'
 );
 assert(
-  content.includes('formatStatementDateLabel') && content.includes('parseLocalDateOnly'),
-  'Must format and parse statement/due dates locally without UTC shift'
+  content.includes('formatStatementDateLabel'),
+  'Must format statement/due dates locally without UTC shift'
 );
 
-// 5. Preserve all existing statement list, date edit, regenerate & loader contracts
+// 5. Remove inline generated-date edit buttons, modal picker, and dead handlers
 [
   'handleOpenDatePicker',
   'handleSelectStatementDate',
   'updateCreditCardStatement',
+  'MuiDateTimePicker',
+  'editDateBtn',
+  'cardDateBtn',
+  'datePickerVisible',
+  'calendar-edit',
+].forEach((removedToken) => {
+  assert(!content.includes(removedToken), `Must remove inline date edit code: ${removedToken}`);
+});
+
+// 6. Preserve remaining statement list, regenerate & loader contracts
+[
   'regenerateCreditCardStatement',
   'runCreditCardStatementScheduler',
   'getAllCreditCardStatements',
-  'MuiDateTimePicker',
   'CommonBottomSheetModal',
-  'editDateBtn',
   'regenerateBtn',
   'loadingContainer',
   'Loading credit card statements...',
